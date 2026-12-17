@@ -243,4 +243,21 @@ Measured with a stand-alone harness (not in the repo) that builds modules at the
 | `br_table` with 60,000 targets, 1 / 8 bodies | 60 KiB / 474 KiB | 3 ms / 25 ms |
 | v128 shuffle chain, 1 / 8 bodies | 128 KiB / 1.0 MiB | 14 ms / 106 ms |
 
-Peak RSS of the harness process while compiling these was about 145 MB. Worst case at the caps is therefore on the order of **2 s of uncancellable CPU and roughly 100-150 MB of Rust heap per call**, against 18 s and 1.5 GB before (review H2). This is a residual risk (no `CHECK_FOR_INTERRUPTS` in Cranelift, and the heap is outside Postgres accounting); a few concurrent `safeside_user` sessions can still saturate CPUs. The compiled-module cache (optimization phase) or a lower `max_functions`/`max_module_bytes` reduces it further. These shapes were not exhaustive; the loads/stores shape is the heaviest I found per byte, and a better adversary may do worse. The numbers still need to be re-measured through the real `wasm_run` path once the test cluster is free.
+Peak RSS of the harness process while compiling these was about 145 MB. Worst case at the caps is therefore on the order of **2 s of uncancellable CPU per call** (see the wasm_run re-measurement below for memory), against 18 s and 1.5 GB before (review H2). This is a residual risk (no `CHECK_FOR_INTERRUPTS` in Cranelift, and the heap is outside Postgres accounting); a few concurrent `safeside_user` sessions can still saturate CPUs. The compiled-module cache (optimization phase) or a lower `max_functions`/`max_module_bytes` reduces it further. These shapes were not exhaustive; the loads/stores shape is the heaviest I found per byte, and a better adversary may do worse. The numbers still need to be re-measured through the real `wasm_run` path once the test cluster is free.
+
+### Compile time through `wasm_run` (re-measured, release build)
+
+`cargo pgrx install --release`, a scratch cluster with `shared_preload_libraries = 'pg_safeside'`, superuser caller, psql `\timing` around `wasm_run(module, 'main', 1e9)` on the second call in a session (the first call warms the engine). The time is dominated by `Module::new` (execution of these guests is a few ms at most). `VmHWM` is the backend's peak RSS for the whole session (two calls), so it overstates one call slightly. Same module shapes as above; all are within the default caps.
+
+| Shape | Size | `wasm_run` wall time | backend VmHWM |
+|---|---|---|---|
+| dependent i64 chain, 1 / 8 bodies | 128 KiB / 1.0 MiB | 56 ms / 358 ms | 54 / 59 MB |
+| sibling blocks + `br_if`, 1 / 8 bodies | 128 KiB / 1.0 MiB | 89 ms / 657 ms | 122 / 158 MB |
+| load/store chain, 1 / 8 bodies | 128 KiB / 1.0 MiB | 236 ms / **1652 ms** | 211 / **265 MB** |
+| calls, 1 body / 8 bodies in 100 functions (1 MB; run traps with "call stack exhausted", timed anyway) | 139 KiB / 903 KiB | 166 ms / 932 ms | 133 / 171 MB |
+| 10,000 tiny functions | 780 KB | 750 ms | 91 MB |
+| v128 shuffle, 1 / 8 bodies | 128 KiB / 1.0 MiB | 20 ms / 111 ms | 42 / 50 MB |
+| 10,000 locals, 1 / 8 bodies | 126 KiB / 1.0 MiB | 12 ms / 56 ms | 35 / 36 MB |
+| `br_table`, 1 / 8 bodies | 59 KiB / 474 KiB | 8 ms / 34 ms | 31 / 32 MB |
+
+These agree with the standalone numbers (the extra few ms are SQL, the caps pre-pass and SHA-256). Worst case found at the caps: **about 1.7 s of uncancellable CPU and about 265 MB peak RSS per call** (the earlier "100-150 MB" estimate was too low: that was the harness process before the engine and the backend's baseline). Still a residual risk, as described above.
