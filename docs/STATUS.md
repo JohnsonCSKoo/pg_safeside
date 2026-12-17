@@ -79,3 +79,33 @@ Found by security review 1 (opus, independent read of the code, exploits run aga
 | H13 | Medium | (Review 2) The A14 `RLIMIT_AS` cap was lifted by the subtransaction callback whenever guest SQL entered a plpgsql `EXCEPTION` block, so any function with an exception block (SECURITY INVOKER is enough) defeated H7: 900 MB allocated under a 64 MB cap. | Exploit run (reviewer) + `rt_h13_memory_cap_survives_exception_block` failing before the fix | fixed: the callback restores only on abort of the subtransaction the limit was lowered in, or an enclosing one |
 | H14 | Low (latent) | (Review 2) Parallel workers would run guest SQL without `IN_GUEST`, the denylist hooks or `RLIMIT_AS`. Unreachable today only because SPI with `read_only=false` never plans parallel. | Plausible (0 workers observed) | fixed: `max_parallel_workers_per_gather` and `max_parallel_maintenance_workers` forced to 0. No test: the guest cannot observe its worker count (EXPLAIN, SHOW and `current_setting` are denied). |
 | H15 | Low | (Review 2) Result marshalling runs outside the A14 cap, bounded only by the A13 raw-size budget. Latent: const-folded immutable functions injected by rewrite would bypass both denylist layers (no denylisted function is immutable today). | Code reading | open (hardening) |
+
+## Verdict at end of phase 1 (2026-12-17)
+
+- **The core claim held on the second attempt, not the first.**
+  - The v0 build passed 71 of 73 of its own tests while containing a critical escape: H1, guest to superuser through the `pg_settings` rule and a GUC change that persisted into the caller's session.
+  - Our own red-team suite did not catch it. An independent review did.
+  - After revision 1 and the fix found by review 2 (H13), no red-team test escapes, and two independent reviews found no open escape route. Final verification: 97 / 97, run twice.
+- **What "the syscall table is GRANT + RLS" needed in practice.** The role switch alone was not enough. It took all of these:
+  - restricted security context instead of `SET ROLE`;
+  - a single-statement DML gate;
+  - an execution-time function denylist (an object-access hook, because builtins skip `needs_fmgr_hook`);
+  - GUC rollback;
+  - plan-cache reset;
+  - an address-space cap during SPI;
+  - stricter role validation;
+  - parallel query off.
+
+  Each of these closes a path that plain Postgres permissions leave open to a hostile tenant.
+- **Still open, or mitigated only:**
+  - Uncancellable compile, up to about 1.65 s and 265 MB per first-seen module per backend.
+  - A Rust allocation failure on the error path aborts the backend.
+  - Non-transactional sequences.
+  - Unbounded growth of `os.blob`.
+  - Timing and catalog side channels (`known_gap_*` tests).
+  - Marshalling outside the memory cap (H15).
+- **Usage costs:**
+  - The library must be preloaded.
+  - `current_setting` is denied to guests.
+  - Callers' cached plans are re-planned after every run.
+- **Not yet done (deferred by the plan):** scheduler, file layer, pipes.
