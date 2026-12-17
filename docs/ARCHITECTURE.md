@@ -156,3 +156,41 @@ Deviations from the spec above. None weakens a security property; the security-r
 - **Unknown SQLSTATEs.** pgrx's `PgSqlErrorCode` only knows the standard codes; a guest SQL error with another code is re-raised as XX000 with `[SQLSTATE xxxxx]` in the message.
 - **Per-statement result memory.** A single huge column value is detoasted before the `max_result_bytes` check runs; Postgres-side memory use per statement is not capped beyond `work_mem` (see `known_gap_pg_side_memory_unbounded`).
 - **Test wiring.** `#[pg_schema]` is not allowed on a file module in pgrx 0.20, so `src/lib.rs` declares `mod tests;` and a `finalize` `extension_sql!` block moves the generated `#[pg_test]` wrappers into the schema `tests` (created by the pgrx test framework) under `cfg(feature = "pg_test")`.
+
+## Revision 1 (after security review 1, docs/review-security-1.md)
+
+These decisions supersede the matching parts of §3-§5.
+
+- **A10 (H1, H8, H11): GUC state never leaves the sandbox.**
+  - On every exit, call `AtEOXact_GUC(false, nest)`, so every GUC change made during the run is discarded, including changes made indirectly (the `pg_settings` rule, function `SET` clauses).
+  - Restore GUCs *before* any host SPI (the audit insert).
+  - Host writes run as the extension owner with `search_path = pg_catalog`, set inside their own GUC nest level.
+  - The forced guest GUCs grow to: `work_mem`, `hash_mem_multiplier = 1`, `maintenance_work_mem`, `temp_file_limit`, `statement_timeout = 0`, `search_path`, `row_security = on`.
+- **A11 (H4, H8): function denylist enforced at execution time.**
+  - `needs_fmgr_hook` returns true for denylisted function OIDs. `fmgr_hook` (FHET_START) raises 42501 while `IN_GUEST`.
+  - This covers calls through views, rules, defaults, inlined SQL functions and cached plans, because every call through an `FmgrInfo` checks it.
+  - Denylist OIDs are resolved once per backend, outside the guest, by name in `pg_catalog`. Names that don't exist are skipped.
+  - Added to the denylist: `current_setting`, `pg_show_all_settings`, replication-slot functions, and `pg_stat_statements_reset` (only if it exists).
+  - The analyze-time walk stays as an early, clearer error.
+  - Because an `FmgrInfo` built before the library loaded would skip the hook, `wasm_run` **refuses to run unless the library is in `shared_preload_libraries`**.
+- **A12 (H2): module complexity is capped before compiling.**
+  - A `wasmparser` pre-pass enforces `max_module_bytes` (default lowered to 1 MiB), at most 10,000 functions, at most 128 KiB per function body, and at most 10,000 locals per function.
+  - The worst-case compile time under these caps is measured and recorded. Compilation itself stays uninterruptible, so this is a residual risk.
+  - The compiled-module cache (optimization phase) removes repeated compiles.
+- **A13 (H3): result marshalling is budgeted before allocation.**
+  - For varlena values, check the raw (toasted) size against the remaining budget before detoasting or running output functions.
+  - Escape into a buffer capped at `max_result_bytes`, failing as soon as the cap is crossed.
+  - Rust buffers grow with `try_reserve`, so an allocation failure becomes a run error rather than an abort.
+- **A14 (H7): Postgres-side memory is capped during SPI.**
+  - While SPI executes a guest statement, `RLIMIT_AS` is lowered to the current VmSize plus `pg_safeside.max_sql_memory_mb` (default 256), and it is restored immediately afterwards on every path.
+  - A `palloc` failure then becomes a normal `ERROR: out of memory` instead of the OOM killer.
+  - This is Linux-only. The residual risk: a third-party library that aborts on `malloc` failure, and the small Rust allocations made on the error path.
+- **A15 (H5, H12): stricter guest-role validation.**
+  - Reject `REPLICATION` too.
+  - Use `is_member_of_role`, which covers members with INHERIT FALSE that can still SET to the role, not only `has_privs_of_role`.
+  - Validation runs again immediately before entering the sandbox.
+- **A16 (H6): durable effects of a failed run.**
+  - Replication slots are closed by A15, and session advisory locks by A11.
+  - Sequence increments are non-transactional by Postgres design. This is a documented gap (`known_gap_sequence_nextval`).
+- **H9:** the deadline path clears `QueryCancelPending` only if our handler set it and no external cancel arrived (see the review's recommendation). The fix is to be tested.
+- **H10:** invariant: after a caught guest SQL error, no host SPI runs and the run always ends in ERROR. A debug assertion and a test cover this.
