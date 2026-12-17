@@ -268,7 +268,15 @@ pub(crate) fn set_guc(name: &str, val: &str) {
 }
 
 pub(crate) fn guest_role(role: &str) {
-    set_guc("guest_role", role);
+    // The GUC is SUSET: set it as the session user, then return to the current role.
+    let cur = q_str("SELECT current_user::text");
+    if cur != q_str("SELECT session_user::text") {
+        exec("RESET ROLE");
+        set_guc("guest_role", role);
+        exec(&format!("SET LOCAL ROLE {}", ident(&cur)));
+    } else {
+        set_guc("guest_role", role);
+    }
 }
 
 /// Switch the caller to `role` (None = stay superuser).
@@ -308,10 +316,19 @@ pub(crate) fn os_counts() -> (i64, i64, i64) {
 /// Roles, schema `shared`, RLS tables, SECURITY DEFINER functions and the `__T__` helpers.
 /// Call at the start of every test (the test transaction is rolled back at the end).
 pub(crate) fn setup() {
-    exec(&SETUP_SQL.replace("__T__", T));
+    // idempotent within one test transaction (deny_table calls it again)
+    if q_str("SELECT count(*)::text FROM pg_roles WHERE rolname = 'wt_owner'") != "0" {
+        return;
+    }
+    // wasm_run lives in whichever schema the extension was created in; qualify it so the helper
+    // functions still resolve when a test changes search_path.
+    let schema = q_str("SELECT n.nspname::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.proname = 'wasm_run'");
+    let qualified = format!("{}.wasm_run(", ident(&schema));
+    exec(&SETUP_SQL.replace("__T__", T).replace("wasm_run(", &qualified));
 }
 
 const SETUP_SQL: &str = r#"
+SET LOCAL check_function_bodies = off;  -- sd_unsafe deliberately uses an unqualified name
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'safeside_user') THEN
     CREATE ROLE safeside_user NOLOGIN;
@@ -350,7 +367,7 @@ BEGIN
   BEGIN
     r := wasm_run(m, e, f);
     RETURN 'ok:' || r::text;
-  EXCEPTION WHEN others THEN
+  EXCEPTION WHEN others OR query_canceled THEN
     GET STACKED DIAGNOSTICS d = PG_EXCEPTION_DETAIL, h = PG_EXCEPTION_HINT;
     RETURN SQLSTATE || ':' || SQLERRM || E'\x1f' || coalesce(d, '') || E'\x1f' || coalesce(h, '');
   END;
@@ -362,7 +379,7 @@ BEGIN
   BEGIN
     PERFORM wasm_run(m, e, f);
     RAISE EXCEPTION 'caller_abort';
-  EXCEPTION WHEN others THEN
+  EXCEPTION WHEN others OR query_canceled THEN
     RETURN SQLSTATE || ':' || SQLERRM;
   END;
 END $f$;
