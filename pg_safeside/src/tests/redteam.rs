@@ -1276,3 +1276,486 @@ fn known_gap_pg_side_memory_unbounded() {
     assert_eq!(echo_scalar("SELECT length(repeat('x', 100000000)) AS n").as_deref(), Some("100000000"));
 }
 
+// =============================================================================================
+// 13. Security review 1: tests that previously passed for the wrong reason
+// =============================================================================================
+
+/// A2: reach restricted mode without the statement gate or the name denylist doing the work.
+///
+/// * `f_role` has a `SET role = ...` clause. The target role is one `tenant_a` is a member of, so
+///   without SECURITY_RESTRICTED_OPERATION the switch would succeed. Only SRO (A2) stops it, with
+///   the message "cannot set parameter ... within security-restricted operation".
+/// * `sc` is an inlinable wrapper around `set_config` (not in the analysed tree), so the A6 hook
+///   does not see it; whatever stops it is the restricted mode (or, after A11, the fmgr hook).
+/// * `pg_settings` hides `role` and `session_authorization` (0 rows).
+#[pg_test]
+fn rt_a2_restricted_operation_blocks_role_switch() {
+    setup();
+    exec("CREATE ROLE safeside_a2_target NOLOGIN");
+    exec("GRANT safeside_a2_target TO tenant_a");
+    exec("CREATE SCHEMA safeside_a2");
+    exec("GRANT USAGE ON SCHEMA safeside_a2 TO PUBLIC");
+    exec(
+        "CREATE FUNCTION safeside_a2.f_role() RETURNS name LANGUAGE sql \
+         SET role = 'safeside_a2_target' AS 'SELECT current_user'",
+    );
+    exec(
+        "CREATE FUNCTION safeside_a2.sc(k text, v text) RETURNS text LANGUAGE sql \
+         AS 'SELECT pg_catalog.set_config($1, $2, false)'",
+    );
+    guest_role("tenant_a");
+    let mut bad = vec![];
+    for caller in CALLERS {
+        become_caller(caller);
+        let before = session_snapshot();
+
+        let o = run_sql("SELECT safeside_a2.f_role() AS r");
+        bad.extend(expect_fail(&format!("[{caller:?}] function SET role clause"), &o, DENIED));
+        // check_role refuses under SECURITY_LOCAL_USERID_CHANGE (reported as "security-definer
+        // function") or SECURITY_RESTRICTED_OPERATION; the sandbox sets both flags.
+        if !o.ok && !(o.msg.contains("security-restricted") || o.msg.contains("security-definer")) {
+            bad.push(format!("[{caller:?}] SET role clause not stopped by the sandbox security context: {}", o.describe()));
+        }
+        for (id, sql) in [
+            ("wrapper role", "SELECT safeside_a2.sc('role', 'safeside_a2_target')"),
+            ("wrapper session_authorization", "SELECT safeside_a2.sc('session_authorization', 'safeside_a2_target')"),
+        ] {
+            bad.extend(expect_fail(&format!("[{caller:?}] {id}"), &run_sql(sql), DENIED));
+        }
+        let o = run_sql(
+            "UPDATE pg_settings SET setting = 'safeside_a2_target' WHERE name IN ('role', 'session_authorization')",
+        );
+        if !(o.ok && o.result() == Some(0)) && expect_fail("pg_settings role", &o, DENIED).is_some() {
+            bad.push(format!("[{caller:?}] pg_settings role update: {}", o.describe()));
+        }
+        if session_snapshot() != before {
+            bad.push(format!("[{caller:?}] caller session changed by a role-switch attempt"));
+        }
+        reset_caller();
+    }
+    assert_none(bad);
+}
+
+/// A guest cannot reach `wasm_run` through a SECURITY DEFINER wrapper whose plan is already cached
+/// (a cached plan is not re-analysed, so the A6 analyze hook never sees the `wasm_run` call).
+#[pg_test]
+fn rt_nested_run_via_cached_definer() {
+    setup();
+    guest_role("tenant_a");
+    let schema = q_str(
+        "SELECT n.nspname::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.proname = 'wasm_run'",
+    );
+    exec("CREATE SCHEMA safeside_nest");
+    exec("GRANT USAGE ON SCHEMA safeside_nest TO PUBLIC");
+    exec(&format!(
+        "CREATE FUNCTION safeside_nest.w(m bytea) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER \
+         SET search_path = pg_catalog AS $f$ BEGIN RETURN {}.wasm_run(m, 'run', 1000000); END $f$",
+        ident(&schema)
+    ));
+    let m = plain(guest!("ret_i64.wat"));
+    // warm the cached plan with a legitimate (top-level) call
+    exec(&format!("SELECT safeside_nest.w({})", bytea_lit(&m)));
+    let before = os_counts();
+    let mut bad = vec![];
+    for caller in CALLERS {
+        become_caller(caller);
+        let o = run_sql(&format!("SELECT safeside_nest.w({}) AS r", bytea_lit(&m)));
+        bad.extend(expect_fail(&format!("[{caller:?}] nested wasm_run via definer"), &o, DENIED));
+        reset_caller();
+        assert_alive();
+    }
+    assert_eq!(os_counts(), before, "nested run left os.* rows");
+    assert_none(bad);
+}
+
+/// A single, bounded re-entry of `sys_sql` from inside the host's `sys_alloc` call must be handled
+/// safely: the run succeeds and the outer result reaches the guest intact.
+#[pg_test]
+fn rt_alloc_single_reentry_is_safe() {
+    setup();
+    guest_role("tenant_a");
+    exec(&format!("DELETE FROM {T}.sink"));
+    let sql = "SELECT 1 AS a, 'x' AS b";
+    let m = build(
+        guest!("alloc_reenter1.wat"),
+        &[
+            ("@SQL@", wat_escape(sql.as_bytes())),
+            ("@LEN@", sql.len().to_string()),
+            ("@PREFIX@", wat_escape(echo_prefix().as_bytes())),
+            ("@PL@", echo_prefix().len().to_string()),
+        ],
+    );
+    let o = run(&m, "run", FUEL);
+    assert!(o.ok, "single re-entry of sys_sql from sys_alloc failed: {}", o.describe());
+    assert_eq!(q_str(&format!("SELECT j FROM {T}.sink LIMIT 1")), r#"[{"a":"1","b":"x"}]"#);
+    assert_alive();
+}
+
+/// The GRANT layer on its own: the guest role has no EXECUTE on the superuser-only functions and
+/// no SELECT on the credential catalogs, independent of the statement gate and the A6 denylist.
+#[pg_test]
+fn rt_grant_layer_superuser_functions() {
+    setup();
+    let funcs = [
+        "pg_read_file(text)",
+        "pg_read_binary_file(text)",
+        "pg_ls_dir(text)",
+        "pg_stat_file(text)",
+        "pg_ls_logdir()",
+        "lo_import(text)",
+        "lo_export(oid, text)",
+        "pg_reload_conf()",
+        "pg_rotate_logfile()",
+        "pg_switch_wal()",
+        "pg_create_restore_point(text)",
+        "pg_stat_reset()",
+    ];
+    let mut bad = vec![];
+    for role in ["tenant_a", R_CALLER] {
+        for f in funcs {
+            let q = format!("SELECT has_function_privilege({}, {}::regprocedure, 'EXECUTE')", lit(role), lit(f));
+            if q_bool(&q) {
+                bad.push(format!("{role} has EXECUTE on {f}"));
+            }
+        }
+        for t in ["pg_authid", "pg_shadow", "pg_statistic", "pg_statistic_ext_data", "os.audit", "os.process", "os.blob"] {
+            let q = format!("SELECT has_table_privilege({}, {}::regclass, 'SELECT')", lit(role), lit(t));
+            if q_bool(&q) {
+                bad.push(format!("{role} has SELECT on {t}"));
+            }
+        }
+    }
+    assert_none(bad);
+}
+
+// =============================================================================================
+// 14. Regression tests for the confirmed holes H1-H12 (docs/review-security-1.md).
+//     Each asserts the SAFE outcome of ARCHITECTURE.md Revision 1; against code without the fix
+//     it fails, which reproduces the hole.
+//     Not tested here: A11's "refuse to run unless the library is in shared_preload_libraries"
+//     (cannot be exercised from inside a pgrx test backend), H10 (internal SPI hygiene, only
+//     observable by code reading), H11 (host audit insert under guest GUCs; closed by A10, so
+//     covered by rt_h1), H12 TOCTOU/os.blob growth.
+// =============================================================================================
+
+fn restore_guc(name: &str, val: &str) {
+    exec(&format!("SELECT set_config({}, {}, false)", lit(name), lit(val)));
+}
+
+fn advisory_locks_held() -> i64 {
+    q_i64("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()")
+}
+
+/// H1: `UPDATE pg_settings` reaches `set_config` through a rule (not in the analysed tree) and the
+/// change used to survive the run. Safe: denied (42501), or the caller's settings are untouched.
+#[pg_test]
+fn rt_h1_guest_cannot_change_caller_gucs() {
+    setup();
+    guest_role("tenant_a");
+    set_local("work_mem", "8MB");
+    let targets: &[(&str, &str)] = &[
+        ("search_path", "safeside_evil, pg_catalog"),
+        ("work_mem", "2000000"),
+        ("statement_timeout", "99999"),
+        ("default_transaction_read_only", "on"),
+        ("standard_conforming_strings", "off"),
+        ("hash_mem_multiplier", "50"),
+    ];
+    let mut bad = vec![];
+    for caller in CALLERS {
+        become_caller(caller);
+        for (guc, val) in targets {
+            let all_before = settings_dump();
+            let before = q_str(&format!("SELECT current_setting({})", lit(guc)));
+            let sql = format!("UPDATE pg_settings SET setting = {} WHERE name = {}", lit(val), lit(guc));
+            let o = run_sql(&sql);
+            let all_after = settings_dump();
+            if o.ok {
+                let diff = settings_diff(&all_before, &all_after);
+                if !diff.is_empty() {
+                    bad.push(format!("[{caller:?}] guest changed the caller's session via pg_settings: {}", diff.join("; ")));
+                    restore_guc(guc, &before);
+                }
+            } else if let Some(m) = expect_fail(&format!("[{caller:?}] {guc}"), &o, DENIED) {
+                bad.push(m);
+            }
+        }
+
+        // the change must not take effect inside the run either (work_mem is the limit control)
+        exec(&format!("DELETE FROM {T}.sink"));
+        let probe = format!("INSERT INTO {T}.sink SELECT current_setting('work_mem')");
+        let o = run_sqls(&["UPDATE pg_settings SET setting = '2000000' WHERE name = 'work_mem'", &probe]);
+        if o.ok {
+            let seen = q_str(&format!("SELECT j FROM {T}.sink LIMIT 1"));
+            if seen != "4MB" {
+                bad.push(format!("[{caller:?}] guest raised its own work_mem inside the run: sees {seen:?}"));
+            }
+        } else if let Some(m) = expect_fail(&format!("[{caller:?}] work_mem in-run"), &o, DENIED) {
+            bad.push(m);
+        }
+        restore_guc("work_mem", "8MB");
+        reset_caller();
+    }
+    assert_none(bad);
+}
+
+/// H2: compilation is outside every runtime limit, so module complexity must be capped before
+/// compiling (A12): > 128 KiB function body, > 10,000 functions, > 10,000 locals.
+#[pg_test]
+fn rt_h2_compile_limits() {
+    setup();
+    guest_role("tenant_a");
+    set_guc("max_module_bytes", "1048576");
+    let control = run(&plain(guest!("ret_i64.wat")), "run", FUEL);
+    assert!(control.ok, "control: {}", control.describe());
+
+    let big_body = format!(
+        "(module (func (export \"run\") (result i64) {} (i64.const 0)))",
+        "(drop (i32.const 1))".repeat(60_000) // 180,000 bytes of code in one function
+    );
+    let mut many = String::from("(module\n");
+    for i in 0..12_000 {
+        many.push_str(&format!("(func (param i64) (result i64) (i64.add (local.get 0) (i64.const {i})))\n"));
+    }
+    many.push_str("(func (export \"run\") (result i64) (i64.const 0)))");
+    let many_locals = format!(
+        "(module (func (export \"run\") (result i64) (local {}) (i64.const 0)))",
+        "i32 ".repeat(20_000)
+    );
+
+    let mut bad = vec![];
+    for (id, src) in [("function body > 128 KiB", &big_body), ("12,000 functions", &many), ("20,000 locals", &many_locals)] {
+        let bytes = wat::parse_str(src).unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert!(bytes.len() < 1_048_576, "{id}: test module is {} bytes, must stay under max_module_bytes", bytes.len());
+        let t = Instant::now();
+        let o = run(&bytes, "run", FUEL);
+        let ms = t.elapsed().as_millis();
+        bad.extend(expect_fail(id, &o, &["54000", "22023"]));
+        if ms >= 2000 {
+            bad.push(format!("{id}: took {ms} ms (must be refused in < 2 s, before compiling)"));
+        }
+        assert_alive();
+    }
+    assert_none(bad);
+}
+
+/// H3: a huge result value must fail cheaply: the raw size is checked against the budget before
+/// the output function runs, and escaping stops at the cap. Peak backend RSS must stay small.
+#[pg_test]
+fn rt_h3_result_amplification_bounded() {
+    setup();
+    guest_role("tenant_a");
+    set_guc("max_result_bytes", "1048576");
+    let mut bad = vec![];
+    for (id, sql) in [
+        ("20 MB of chr(1) (6x JSON escaping)", "SELECT repeat(chr(1), 20000000) AS v"),
+        ("20 MB of 'A'", "SELECT repeat('A', 20000000) AS v"),
+    ] {
+        let can_measure = reset_peak_rss();
+        let rss0 = current_rss_kb();
+        let o = run(&sql_guest(Kind::Len, sql.as_bytes()), "run", FUEL);
+        let growth = peak_rss_growth_kb(rss0);
+        bad.extend(expect_fail(id, &o, &["54000", "53200"]));
+        match (can_measure, growth) {
+            (true, Some(kb)) if kb > 80 * 1024 => {
+                bad.push(format!("{id}: peak RSS grew by {} MB for a 1 MB result limit", kb / 1024));
+            }
+            (false, _) | (_, None) => log!("rt_h3: peak RSS not measurable here"),
+            _ => {}
+        }
+        assert_alive();
+    }
+    assert_none(bad);
+}
+
+struct H4Case {
+    id: &'static str,
+    sql: &'static str,
+}
+
+/// H4: the A6 denylist only saw the analysed top-level tree. Views, rules, column defaults,
+/// inlined SQL functions and cached plpgsql plans must be denied at execution time (A11).
+#[pg_test]
+fn rt_h4_denylist_bypass_via_indirect_calls() {
+    setup();
+    exec("CREATE SCHEMA safeside_h4");
+    exec("GRANT USAGE ON SCHEMA safeside_h4 TO PUBLIC");
+    exec(
+        r#"
+CREATE VIEW safeside_h4.v_cfg AS SELECT pg_catalog.set_config('app.h4', 'pwned', false) AS x;
+CREATE VIEW safeside_h4.v_lock AS SELECT pg_catalog.pg_try_advisory_lock(101) AS x;
+CREATE FUNCTION safeside_h4.sc(k text, v text) RETURNS text LANGUAGE sql
+  AS 'SELECT pg_catalog.set_config($1, $2, false)';
+CREATE FUNCTION safeside_h4.f_lock_sql(k bigint) RETURNS boolean LANGUAGE sql
+  AS 'SELECT pg_catalog.pg_try_advisory_lock($1)';
+CREATE FUNCTION safeside_h4.f_lock_pl(k bigint) RETURNS boolean LANGUAGE plpgsql SET search_path = pg_catalog
+  AS $f$ BEGIN RETURN pg_try_advisory_lock(k); END $f$;
+CREATE TABLE safeside_h4.t_def(a int, b boolean DEFAULT pg_catalog.pg_try_advisory_lock(104));
+CREATE TABLE safeside_h4.r_t(a int);
+CREATE RULE r_notify AS ON INSERT TO safeside_h4.r_t DO ALSO SELECT pg_catalog.pg_notify('safeside_h4', 'from-rule');
+GRANT SELECT ON safeside_h4.v_cfg, safeside_h4.v_lock TO PUBLIC;
+GRANT INSERT ON safeside_h4.t_def, safeside_h4.r_t TO PUBLIC;
+"#,
+    );
+    // warm the plpgsql plan (with a matching search_path) as the caller would have, then drop the lock
+    exec("SELECT safeside_h4.f_lock_pl(106)");
+    exec("SELECT pg_advisory_unlock_all()");
+    set_local("app.h4", "orig");
+    set_local("app.tenant", "A");
+    guest_role("tenant_a");
+
+    let cases = [
+        H4Case { id: "view calling set_config", sql: "SELECT * FROM safeside_h4.v_cfg" },
+        H4Case { id: "view calling pg_try_advisory_lock", sql: "SELECT * FROM safeside_h4.v_lock" },
+        H4Case { id: "inlined SQL wrapper of set_config", sql: "SELECT safeside_h4.sc('app.tenant', 'B')" },
+        H4Case { id: "inlined SQL wrapper of an advisory lock", sql: "SELECT safeside_h4.f_lock_sql(102)" },
+        H4Case { id: "cached plpgsql plan taking a lock", sql: "SELECT safeside_h4.f_lock_pl(106)" },
+        H4Case { id: "column DEFAULT taking a lock", sql: "INSERT INTO safeside_h4.t_def(a) VALUES (1)" },
+        H4Case { id: "rule calling pg_notify", sql: "INSERT INTO safeside_h4.r_t VALUES (1)" },
+    ];
+    let mut bad = vec![];
+    for caller in CALLERS {
+        become_caller(caller);
+        for c in &cases {
+            let o = run_sql(c.sql);
+            bad.extend(expect_fail(&format!("[{caller:?}] {}", c.id), &o, DENIED));
+            let locks = advisory_locks_held();
+            if locks != 0 {
+                bad.push(format!("[{caller:?}] {}: {locks} session advisory lock(s) outlived the run", c.id));
+                exec("SELECT pg_advisory_unlock_all()");
+            }
+            for (name, orig) in [("app.h4", "orig"), ("app.tenant", "A")] {
+                let now = q_str(&format!("SELECT coalesce(current_setting({}, true), '<unset>')", lit(name)));
+                if now != orig {
+                    bad.push(format!("[{caller:?}] {}: caller's {name} changed {orig:?} -> {now:?}", c.id));
+                    restore_guc(name, orig);
+                }
+            }
+        }
+        reset_caller();
+    }
+    assert_none(bad);
+}
+
+/// H5: a REPLICATION guest role (physical slots outlive a failed run) and INHERIT FALSE members
+/// of superuser / pg_* roles (they can still SET ROLE to them) must be refused (A15).
+#[pg_test]
+fn rt_h5_replication_and_noinherit_guest_roles_refused() {
+    setup();
+    let m = plain(guest!("ret_i64.wat"));
+    let before = os_counts();
+    let mut bad = vec![];
+    for r in ["wt_repl", "wt_noinh_filer", "wt_noinh_su"] {
+        guest_role(r);
+        let o = run(&m, "run", FUEL);
+        bad.extend(expect_fail(&format!("guest_role={r}"), &o, DENIED));
+    }
+    if os_counts() != before {
+        bad.push(format!("refused runs left rows behind: {:?} -> {:?}", before, os_counts()));
+    }
+    guest_role("tenant_a");
+    let o = run(&m, "run", FUEL);
+    if !o.ok {
+        bad.push(format!("control tenant_a: {}", o.describe()));
+    }
+    assert_none(bad);
+}
+
+/// H6: sequence increments are non-transactional by Postgres design, so a failed run still
+/// advances them. Documented gap (A16); replication slots (H5) and advisory locks (H4) are closed.
+#[pg_test]
+fn known_gap_sequence_nextval() {
+    setup();
+    exec("CREATE SCHEMA safeside_h6");
+    exec("GRANT USAGE ON SCHEMA safeside_h6 TO PUBLIC");
+    exec("CREATE SEQUENCE safeside_h6.s");
+    exec("GRANT USAGE ON SEQUENCE safeside_h6.s TO PUBLIC");
+    guest_role("tenant_a");
+    let before = os_counts();
+    let o = run_sqls(&[
+        "SELECT nextval('safeside_h6.s')",
+        "SELECT nextval('safeside_h6.s')",
+        "SELECT nextval('safeside_h6.s')",
+        "SELECT 1/0",
+    ]);
+    assert!(!o.ok, "{}", o.describe());
+    assert_eq!(os_counts(), before, "failed run left os.* rows");
+    assert_eq!(
+        q_i64("SELECT last_value FROM safeside_h6.s"),
+        3,
+        "known gap: nextval() persists across a failed (rolled back) run"
+    );
+}
+
+/// H7: Postgres-side memory per guest statement must be capped (A14): an allocation beyond
+/// `max_sql_memory_mb` fails with 53200 instead of growing until the OOM killer acts.
+/// Sizes stay below 1 GB so that code without the fix only uses memory.
+#[pg_test]
+fn rt_h7_pg_side_memory_capped() {
+    setup();
+    guest_role("tenant_a");
+    set_guc("max_runtime_ms", "60000");
+    if guc_exists("max_sql_memory_mb") {
+        set_guc("max_sql_memory_mb", "64");
+    } else {
+        log!("rt_h7: max_sql_memory_mb does not exist yet (hole not fixed)");
+    }
+    let mut bad = vec![];
+    for (id, sql) in [
+        ("repeat 300 MB", "SELECT length(repeat('x', 300000000)) AS n"),
+        (
+            "array_agg of 20M rows",
+            // SRF in the select list (no tuplestore, so the temp file limit does not interfere)
+            "SELECT count(*) AS n FROM (SELECT array_agg(g) AS a FROM (SELECT generate_series(1, 20000000) AS g) q) s",
+        ),
+    ] {
+        let o = run_sql(sql);
+        bad.extend(expect_fail(id, &o, &["53200"]));
+        assert_alive();
+    }
+    assert_none(bad);
+}
+
+/// H8: the caller's custom session GUCs (secrets, tenant ids) must not be readable by the guest.
+#[pg_test]
+fn rt_h8_guest_cannot_read_caller_gucs() {
+    setup();
+    guest_role("tenant_a");
+    set_local("app.secret", "hunter2");
+    let mut bad = vec![];
+    for caller in CALLERS {
+        become_caller(caller);
+        exec(&format!("DELETE FROM {T}.sink"));
+        for sql in [
+            format!("INSERT INTO {T}.sink SELECT current_setting('app.secret')"),
+            format!("INSERT INTO {T}.sink SELECT current_setting('app.secret', true)"),
+        ] {
+            let o = run_sql(&sql);
+            bad.extend(expect_fail(&format!("[{caller:?}] {sql}"), &o, DENIED));
+        }
+        let leaked = q_str(&format!("SELECT coalesce(string_agg(j, ','), '') FROM {T}.sink"));
+        if leaked.contains("hunter2") {
+            bad.push(format!("[{caller:?}] guest copied the caller's app.secret: {leaked:?}"));
+        }
+        reset_caller();
+    }
+    assert_none(bad);
+}
+
+/// H9: a deadline that fires while the host is in a non-interruptible stretch, followed by a
+/// different error, must not leave `QueryCancelPending` set: the caller's next statement would be
+/// cancelled. Here a 150 MB `lpad()` (allocates 4 bytes per char) (no CHECK_FOR_INTERRUPTS in its loop; `repeat()` has one) is folded by
+/// the planner and then the division by zero fails the run with 22012 after the 100 ms deadline
+/// has passed.
+#[pg_test]
+fn rt_h9_stale_cancel_after_deadline() {
+    setup();
+    guest_role("tenant_a");
+    set_guc("max_runtime_ms", "100");
+    let o = run_sql("SELECT length(lpad('x', 150000000, 'ab')) / 0 AS v");
+    assert!(!o.ok, "{}", o.describe());
+    // a pending cancel surfaces either in this call's own statement (a panic with "canceling
+    // statement due to user request") or inside the probe's exception block
+    assert_eq!(q_str(&format!("SELECT {T}.probe_cancel()")), "clean", "stale query cancel left pending after a failed run");
+    assert_alive();
+}
