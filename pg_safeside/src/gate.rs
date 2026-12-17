@@ -177,6 +177,106 @@ fn is_denied_oid(oid: pg_sys::Oid) -> bool {
     guard.binary_search(&oid.to_u32()).is_ok()
 }
 
+/// Names looked up exactly (syscache list lookups): the `EXACT` entries plus the names matched in
+/// any schema that are not prefixes.
+fn exact_needles() -> impl Iterator<Item = &'static str> {
+    EXACT.iter().copied().chain(["pg_stat_statements_reset", "wasm_run"])
+}
+
+/// Prefixes looked up as an index range (`proname >= prefix`, stop at the first name that no
+/// longer starts with it): the `PREFIX` entries plus `dblink`.
+fn prefix_needles() -> impl Iterator<Item = &'static str> {
+    PREFIX.iter().copied().chain(["dblink"])
+}
+
+unsafe fn proc_form(tup: pg_sys::HeapTuple) -> *const pg_sys::FormData_pg_proc {
+    // GETSTRUCT: the fixed-size part of the tuple data starts at t_hoff
+    let hdr = (*tup).t_data;
+    (hdr as *const u8).add((*hdr).t_hoff as usize) as *const pg_sys::FormData_pg_proc
+}
+
+unsafe fn proc_name(form: *const pg_sys::FormData_pg_proc) -> String {
+    CStr::from_ptr((*form).proname.data.as_ptr()).to_string_lossy().into_owned()
+}
+
+/// Catalog lookups for the denylist (O4): no SQL, no row-by-row scan of `pg_proc`.
+/// * exact names: `SearchSysCacheList1(PROCNAMEARGSNSP, name)` returns every overload in every
+///   schema; each is filtered through `denied_name` with its real namespace, as before;
+/// * prefixes: one range scan of the `(proname, proargtypes, pronamespace)` index per prefix.
+///
+/// The result is the set the old `SELECT ... FROM pg_proc WHERE pronamespace = 'pg_catalog' OR
+/// proname LIKE 'dblink%' OR ...` produced after `denied_name` filtering (a test compares the two).
+unsafe fn resolve_denylist() -> Vec<u32> {
+    let catalog = pg_sys::Oid::from(pg_sys::PG_CATALOG_NAMESPACE);
+    let mut v: Vec<u32> = Vec::new();
+
+    for needle in exact_needles() {
+        let c = std::ffi::CString::new(needle).unwrap_or_default();
+        let list = pg_sys::SearchSysCacheList(
+            pg_sys::SysCacheIdentifier::PROCNAMEARGSNSP as i32,
+            1,
+            pg_sys::Datum::from(c.as_ptr() as usize),
+            pg_sys::Datum::from(0usize),
+            pg_sys::Datum::from(0usize),
+        );
+        let n = (*list).n_members as usize;
+        for i in 0..n {
+            let ct = *(*list).members.as_slice(n).get_unchecked(i);
+            let form = proc_form(&mut (*ct).tuple as pg_sys::HeapTuple);
+            if denied_name(&proc_name(form), (*form).pronamespace == catalog) {
+                v.push((*form).oid.to_u32());
+            }
+        }
+        pg_sys::ReleaseCatCacheList(list);
+    }
+
+    let rel = pg_sys::table_open(pg_sys::ProcedureRelationId, pg_sys::AccessShareLock as i32);
+    for prefix in prefix_needles() {
+        let c = std::ffi::CString::new(prefix).unwrap_or_default();
+        let mut key: pg_sys::ScanKeyData = std::mem::zeroed();
+        pg_sys::ScanKeyInit(
+            &mut key,
+            pg_sys::Anum_pg_proc_proname as pg_sys::AttrNumber,
+            pg_sys::BTGreaterEqualStrategyNumber as pg_sys::StrategyNumber,
+            pg_sys::RegProcedure::from(pg_sys::F_NAMEGE),
+            pg_sys::Datum::from(c.as_ptr() as usize),
+        );
+        let scan = pg_sys::systable_beginscan(
+            rel,
+            pg_sys::Oid::from(pg_sys::ProcedureNameArgsNspIndexId),
+            true,
+            std::ptr::null_mut(),
+            1,
+            &mut key,
+        );
+        // Index order is only guaranteed for an index scan; with `IgnoreSystemIndexes` (or a
+        // reindex in progress) the scan is a filtered heap scan and must be read to the end.
+        let ordered = !(*scan).irel.is_null();
+        loop {
+            let tup = pg_sys::systable_getnext(scan);
+            if tup.is_null() {
+                break;
+            }
+            let form = proc_form(tup);
+            let name = proc_name(form);
+            if !name.starts_with(prefix) {
+                if ordered {
+                    break;
+                }
+                continue;
+            }
+            if denied_name(&name, (*form).pronamespace == catalog) {
+                v.push((*form).oid.to_u32());
+            }
+        }
+        pg_sys::systable_endscan(scan);
+    }
+    pg_sys::table_close(rel, pg_sys::AccessShareLock as i32);
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// Resolve the denylisted function OIDs, once per backend and again after pg_proc changes.
 /// Must run outside the guest, as the caller, with a pinned `search_path` (all names are
 /// qualified anyway). Names that do not exist are skipped.
@@ -184,48 +284,34 @@ pub fn refresh_denylist() {
     if !DENY_DIRTY.swap(false, Ordering::SeqCst) {
         return;
     }
-    // The flag is cleared before the scan: an invalidation that arrives during the scan sets it
-    // again and forces another refresh at the next call.
-    let found: Result<Vec<u32>, spi::Error> = Spi::connect(|c| {
-        let t = c.select(
-            "SELECT p.oid, p.proname::pg_catalog.text, p.pronamespace \
-             FROM pg_catalog.pg_proc p \
-             WHERE p.pronamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace \
-                OR p.proname OPERATOR(pg_catalog.~~) 'dblink%' \
-                OR p.proname OPERATOR(pg_catalog.=) 'pg_stat_statements_reset' \
-                OR p.proname OPERATOR(pg_catalog.=) 'wasm_run'",
-            None,
-            &[],
-        )?;
-        let mut v: Vec<u32> = Vec::new();
-        for row in t {
-            let oid = row.get::<pg_sys::Oid>(1)?;
-            let name = row.get::<String>(2)?;
-            let ns = row.get::<pg_sys::Oid>(3)?;
-            if let (Some(oid), Some(name), Some(ns)) = (oid, name, ns) {
-                if denied_name(&name, ns == pg_sys::Oid::from(pg_sys::PG_CATALOG_NAMESPACE)) {
-                    v.push(oid.to_u32());
-                }
+    // The flag is cleared before the lookup: an invalidation that arrives during it sets it
+    // again and forces another refresh at the next call. If anything raises an ERROR the flag is
+    // set again so the next call retries.
+    struct Redirty(bool);
+    impl Drop for Redirty {
+        fn drop(&mut self) {
+            if self.0 {
+                DENY_DIRTY.store(true, Ordering::SeqCst);
             }
         }
-        Ok::<_, spi::Error>(v)
-    });
-    match found {
-        Ok(mut v) => {
-            v.sort_unstable();
-            v.dedup();
-            let mut g = DENY_OIDS.lock().unwrap_or_else(|p| p.into_inner());
-            *g = v;
-        }
-        Err(e) => {
-            DENY_DIRTY.store(true, Ordering::SeqCst);
-            ereport!(
-                ERROR,
-                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
-                format!("{}: could not resolve the function denylist: {e}", crate::EXT_NAME)
-            );
-        }
     }
+    let mut guard = Redirty(true);
+    let v = unsafe { resolve_denylist() };
+    guard.0 = false;
+    let mut g = DENY_OIDS.lock().unwrap_or_else(|p| p.into_inner());
+    *g = v;
+}
+
+/// The currently resolved denylist (sorted), for the tests.
+#[cfg(any(test, feature = "pg_test"))]
+pub fn denylist_snapshot() -> Vec<u32> {
+    DENY_OIDS.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// Resolve now, bypassing the dirty flag, for the tests.
+#[cfg(any(test, feature = "pg_test"))]
+pub fn resolve_for_test() -> Vec<u32> {
+    unsafe { resolve_denylist() }
 }
 
 #[pg_guard]

@@ -250,3 +250,116 @@ fn c_host_statements_survive_invalidation_and_hostile_search_path() {
     assert_eq!(q_i64("SELECT count(*) FROM o3_decoy.blob") + q_i64("SELECT count(*) FROM o3_decoy.audit"), 0);
     assert_eq!(os_counts().1, a0 + 1);
 }
+
+// ---------------------------------------------------------------------------------------------
+// O4: denylist resolution by catalog lookups instead of a pg_proc scan through SPI
+// ---------------------------------------------------------------------------------------------
+
+/// The resolution the extension used before O4: scan `pg_proc` through SPI, filter with
+/// `denied_name`.
+fn old_scan_denylist() -> Vec<u32> {
+    let mut v: Vec<u32> = Spi::connect(|c| {
+        let t = c.select(
+            "SELECT p.oid, p.proname::pg_catalog.text, p.pronamespace \
+             FROM pg_catalog.pg_proc p \
+             WHERE p.pronamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace \
+                OR p.proname OPERATOR(pg_catalog.~~) 'dblink%' \
+                OR p.proname OPERATOR(pg_catalog.=) 'pg_stat_statements_reset' \
+                OR p.proname OPERATOR(pg_catalog.=) 'wasm_run'",
+            None,
+            &[],
+        )?;
+        let mut v = vec![];
+        for row in t {
+            let oid = row.get::<pg_sys::Oid>(1)?;
+            let name = row.get::<String>(2)?;
+            let ns = row.get::<pg_sys::Oid>(3)?;
+            if let (Some(oid), Some(name), Some(ns)) = (oid, name, ns) {
+                if crate::gate::denied_name(&name, ns == pg_sys::Oid::from(pg_sys::PG_CATALOG_NAMESPACE)) {
+                    v.push(oid.to_u32());
+                }
+            }
+        }
+        Ok::<_, pgrx::spi::Error>(v)
+    })
+    .expect("old denylist scan");
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+fn oid_of(regproc: &str) -> u32 {
+    q_i64(&format!("SELECT '{regproc}'::regprocedure::oid::bigint")) as u32
+}
+
+#[pg_test]
+fn c_denylist_lookup_matches_old_scan() {
+    setup();
+    guest_role("tenant_a");
+    exec("CREATE SCHEMA o4_decoy");
+    exec(
+        r#"
+CREATE FUNCTION o4_decoy.dblink_probe() RETURNS int LANGUAGE sql AS 'SELECT 1';
+CREATE FUNCTION o4_decoy.dblink() RETURNS int LANGUAGE sql AS 'SELECT 1';
+CREATE FUNCTION o4_decoy.dblink_exec(text) RETURNS int LANGUAGE sql AS 'SELECT 1';
+CREATE FUNCTION o4_decoy.pg_stat_statements_reset() RETURNS int LANGUAGE sql AS 'SELECT 1';
+CREATE FUNCTION o4_decoy.wasm_run(int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+-- outside pg_catalog these names are not on the list
+CREATE FUNCTION o4_decoy.lo_probe() RETURNS int LANGUAGE sql AS 'SELECT 1';
+CREATE FUNCTION o4_decoy.pg_advisory_probe() RETURNS int LANGUAGE sql AS 'SELECT 1';
+CREATE FUNCTION o4_decoy.set_config(int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+CREATE FUNCTION o4_decoy.dblin() RETURNS int LANGUAGE sql AS 'SELECT 1';
+"#,
+    );
+    let new = crate::gate::resolve_for_test();
+    let old = old_scan_denylist();
+    assert!(old.len() > 40, "the old scan found only {} functions", old.len());
+    assert_eq!(new, old, "catalog lookups and the old scan must resolve the same OIDs");
+
+    for f in [
+        "pg_catalog.set_config(text,text,boolean)",
+        "pg_catalog.current_setting(text)",
+        "pg_catalog.current_setting(text,boolean)",
+        "pg_catalog.pg_advisory_lock(bigint)",
+        "pg_catalog.pg_try_advisory_lock(bigint)",
+        "pg_catalog.lo_import(text)",
+        "pg_catalog.loread(integer,integer)",
+        "pg_catalog.pg_read_file(text)",
+        "pg_catalog.pg_ls_dir(text)",
+        "pg_catalog.pg_sleep(double precision)",
+        "pg_catalog.pg_notify(text,text)",
+        "o4_decoy.dblink_probe()",
+        "o4_decoy.dblink()",
+        "o4_decoy.dblink_exec(text)",
+        "o4_decoy.pg_stat_statements_reset()",
+        "o4_decoy.wasm_run(integer)",
+        "public.wasm_run(bytea,text,bigint)",
+    ] {
+        // `public.wasm_run` lives in whichever schema the extension is installed in
+        let sig = if f.starts_with("public.") {
+            let schema = q_str(
+                "SELECT n.nspname::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE p.proname = 'wasm_run' AND p.pronargs = 3",
+            );
+            f.replacen("public", &ident(&schema), 1)
+        } else {
+            f.to_string()
+        };
+        assert!(new.binary_search(&oid_of(&sig)).is_ok(), "{sig} must be on the denylist");
+    }
+    for f in ["o4_decoy.lo_probe()", "o4_decoy.pg_advisory_probe()", "o4_decoy.set_config(integer)", "o4_decoy.dblin()"] {
+        assert!(new.binary_search(&oid_of(f)).is_err(), "{f} is outside pg_catalog and must not be on the list");
+    }
+
+    // the backend's live list follows the catalog: the syscache callback marks it dirty, the next
+    // run re-resolves it
+    let m = const_module(910_061);
+    assert_eq!(ok_result(&m), 910_061);
+    let live = crate::gate::denylist_snapshot();
+    assert_eq!(live, new, "the live denylist must match a fresh resolution after a catalog change");
+    // and the guest is still refused for the decoy and for the real functions
+    let o = run_sql("SELECT o4_decoy.dblink_probe() AS x");
+    assert!(expect_fail("decoy dblink", &o, &["42501"]).is_none(), "{}", o.describe());
+    let o = run_sql("SELECT pg_catalog.set_config('app.x', '1', false) AS x");
+    assert!(expect_fail("set_config", &o, &["42501"]).is_none(), "{}", o.describe());
+}
