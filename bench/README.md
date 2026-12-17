@@ -46,7 +46,8 @@ From Git Bash use `powershell.exe -c 'wsl -d Ubuntu-24.04 -u pgdev -- bash ...'`
     wsl -d Ubuntu-24.04 -u pgdev -- bash /mnt/c/projects/pg_safeside/bench/cluster.sh start
     wsl -d Ubuntu-24.04 -u pgdev -- bash /mnt/c/projects/pg_safeside/bench/run.sh load           # compile guests, fill bench.mods
     wsl -d Ubuntu-24.04 -u pgdev -- bash /mnt/c/projects/pg_safeside/bench/run.sh                # cold warm breakdown sql fuel conc
-    wsl -d Ubuntu-24.04 -u pgdev -- bash /mnt/c/projects/pg_safeside/bench/run.sh perf           # flat perf profiles (needs `perf`)
+    wsl -d Ubuntu-24.04 -u root  -- bash /mnt/c/projects/pg_safeside/bench/run.sh perf coldperf strace   # profiles; root for kernel samples (needs perf, strace)
+    wsl -d Ubuntu-24.04 -u pgdev -- bash /mnt/c/projects/pg_safeside/bench/run.sh coldhost plancache    # extra cold-start and plan-cache experiments
     wsl -d Ubuntu-24.04 -u pgdev -- bash /mnt/c/projects/pg_safeside/bench/cluster.sh stop       # leave it stopped
 
 Interactive: `psql -h /home/pgdev/bench-sock -p 55417 -U pgdev bench`.
@@ -55,7 +56,7 @@ Interactive: `psql -h /home/pgdev/bench-sock -p 55417 -U pgdev bench`.
 
 | Path | Purpose |
 |---|---|
-| `run.sh` | driver; one step per benchmark (`load cold warm breakdown sql fuel conc perf`); raw summaries go to `results/` |
+| `run.sh` | driver; one step per benchmark (`load cold coldhost warm breakdown sql fuel conc plancache perf coldperf strace`); raw summaries go to `results/` |
 | `guests/*.wat`, `guests/*.wat.in` | guest sources: `trivial` (returns 42), `loop10m`, templates `sql_n` / `sql_n_alloc` (N calls to `sys_sql`; the `_alloc` one exports `sys_alloc` so results are marshalled into guest memory); `gen_big.py` generates the ~100 KB module |
 | `sql/*.sql` | pgbench / psql scripts (`warm.sql` is the standard call: `wasm_run((SELECT bytes FROM bench.mods WHERE name = :mod), 'run', :fuel)`) |
 | `stats.py`, `perf_cat.py` | median / p95 / p99 summary; perf report to category aggregation |
