@@ -17,6 +17,7 @@ macro_rules! guest {
 }
 
 mod correctness;
+mod optimization;
 mod redteam;
 mod smoke;
 

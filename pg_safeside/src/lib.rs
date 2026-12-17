@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 mod engine;
 mod gate;
 mod memlimit;
+mod modcache;
 mod sandbox;
 mod syscall;
 
@@ -52,6 +53,7 @@ static MAX_ROWS: GucSetting<i32> = GucSetting::<i32>::new(10000);
 static MAX_RESULT_BYTES: GucSetting<i32> = GucSetting::<i32>::new(1024 * 1024);
 static GUEST_WORK_MEM: GucSetting<i32> = GucSetting::<i32>::new(4096);
 static GUEST_TEMP_FILE_LIMIT: GucSetting<i32> = GucSetting::<i32>::new(65536);
+static MODULE_CACHE_MB: GucSetting<i32> = GucSetting::<i32>::new(64);
 
 fn define_guc_int(
     name: &'static CStr,
@@ -186,6 +188,14 @@ fn define_gucs() {
         0,
         i32::MAX,
         GucFlags::UNIT_KB,
+    );
+    define_guc_int(
+        guc_name!("module_cache_mb"),
+        c"Per-backend cache of compiled modules, in MB (0 disables it)",
+        &MODULE_CACHE_MB,
+        0,
+        4096,
+        GucFlags::default(),
     );
 }
 
@@ -415,14 +425,18 @@ fn wasm_run(module: &[u8], entry: &str, fuel: i64) -> JsonB {
     let invoker = role_name(unsafe { pg_sys::GetUserId() });
 
     // --- compile (host only; no guest code; not interruptible, bounded by the A12 caps) ---
-    let compiled = match engine::compile(module) {
+    // O1: the caps pre-pass above ran on this call's bytes, so a cached module cannot bypass caps
+    // lowered after it was cached. Only the compiled artifact is reused; the Store and Instance
+    // are fresh on every run (O2).
+    let hash_arr: [u8; 32] = Sha256::digest(module).into();
+    let compiled = match modcache::get_or_compile(&hash_arr, module, MODULE_CACHE_MB.get()) {
         Ok(m) => m,
         Err(m) => raise(
             PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
             format!("{EXT_NAME}: invalid module: {m}"),
         ),
     };
-    let hash: Vec<u8> = Sha256::digest(module).to_vec();
+    let hash: Vec<u8> = hash_arr.to_vec();
 
     // --- host writes as extension owner (4), in their own GUC nest level (A10) ---
     let pid: i64 = sandbox::host_scope(|| {
