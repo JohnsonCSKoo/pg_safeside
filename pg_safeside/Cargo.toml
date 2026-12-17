@@ -1,0 +1,36 @@
+[package]
+name = "pg_safeside"
+version = "0.0.1"
+edition = "2021"
+license = "BSD-3-Clause"
+description = "Run untrusted WebAssembly inside Postgres with the authority of one low-privilege role"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = ["pg17"]
+pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
+pg_test = ["dep:wat"]
+
+[dependencies]
+pgrx = "=0.20.1"
+wasmtime = { version = "=51.0.1", default-features = false, features = ["runtime", "cranelift", "std"] }
+sha2 = "0.10"
+serde_json = "1"
+wat = { version = "1", optional = true }
+
+[dev-dependencies]
+pgrx-tests = "=0.20.1"
+
+[profile.dev]
+panic = "unwind"
+
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release]
+panic = "unwind"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
