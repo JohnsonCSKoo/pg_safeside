@@ -20,10 +20,11 @@ Running log of decisions, results and confirmed security holes. Newest entries g
 
 - [x] Research notes (pgwasm, pgrx/PG version, build env, isolation gaps)
 - [x] Scaffold extension + schema
-- [x] `wasm_run` + `sys_sql` (v0; security fixes pending)
-- [ ] Red-team suite
-- [ ] Correctness tests / CI script
-- [ ] Benchmarks + optimization
+- [x] `wasm_run` + `sys_sql` (v0 + revision 1 fixes)
+- [x] Red-team suite (61 rt_ + 7 known_gap_ tests; two security reviews)
+- [x] Correctness tests / CI script (`scripts/ci.sh`)
+- [x] Baseline benchmarks (docs/bench.md)
+- [ ] Optimization
 
 ## Test results
 
@@ -43,6 +44,10 @@ Running log of decisions, results and confirmed security holes. Newest entries g
 
 Worst-case compile time through `wasm_run` at the A12 caps (release): 1.65 s, 265 MB backend peak (see ARCHITECTURE.md, Implementation notes).
 
+### Run 3 (2026-12-17, after security review 2): 88 / 88 pass
+
+Security review 2 (docs/review-security-2.md, independent, exploits run on a scratch cluster) found 11 of 12 fixes holding and **H7 broken** (new H13 below). New test `rt_h13_memory_cap_survives_exception_block` was run against the code before the fix and failed as expected: a 500 MB allocation succeeded under a 64 MB cap, for both a superuser and a member caller. With the fix: 88 / 88 pass (`scripts/ci.sh`; fmt and clippy are warnings only).
+
 ## Confirmed security holes
 
 Found by security review 1 (opus, independent read of the code, exploits run against PG 17.12). Status column is updated as fixes land; nothing here is hidden or removed.
@@ -55,9 +60,12 @@ Found by security review 1 (opus, independent read of the code, exploits run aga
 | H4 | Medium | A6 denylist only sees the top-level analysed query: views, rules, column defaults, inlined SQL functions and cached plpgsql plans bypass it (wrapped `set_config` changed `app.tenant` and read another tenant's RLS-protected row; session advisory locks outlived the run). | Exploit run | fixed (`rt_h4_denylist_bypass_via_indirect_calls`, `rt_h4_caller_warmed_plpgsql_state_is_rechecked`, `rt_nested_run_via_cached_definer`); the fmgr hook alone cannot see builtins, so `OAT_FUNCTION_EXECUTE` + `ResetPlanCache` carry it |
 | H5 | Medium | A1 does not reject `REPLICATION` roles; such a guest created a physical replication slot that pins WAL and survived its own failed run. | Exploit run | fixed (`rt_h5_replication_and_noinherit_guest_roles_refused`) |
 | H6 | Medium | Failed runs leave durable unaudited effects: sequence increments, replication slots, session advisory locks (A3 claim was false). | Exploit run | mitigated: slots (H5) and advisory locks (H4) closed; sequence increments remain a documented gap (`known_gap_sequence_nextval`) |
-| H7 | Medium | Postgres-side memory per statement is uncapped (`repeat`, `array_agg`, raised `work_mem`/`hash_mem_multiplier`); likely outcome is the kernel OOM killer and a cluster-wide restart, not a per-run error. | Measured | mitigated (`rt_h7_pg_side_memory_capped`, `rt_pg_side_memory_default_cap`); residual: Rust allocation failure on the error path aborts the backend, see ARCHITECTURE.md |
+| H7 | Medium | Postgres-side memory per statement is uncapped (`repeat`, `array_agg`, raised `work_mem`/`hash_mem_multiplier`); likely outcome is the kernel OOM killer and a cluster-wide restart, not a per-run error. | Measured | mitigated, **was broken until H13 fix** (`rt_h7_pg_side_memory_capped`, `rt_pg_side_memory_default_cap`); residual: Rust allocation failure on the error path aborts the backend, see ARCHITECTURE.md |
 | H8 | Low-Med | Guest can read the caller's custom session GUCs (`current_setting('app.jwt_secret')` returned the secret) and write them via H4. | Exploit run | fixed (`rt_h8_guest_cannot_read_caller_gucs`); side effect: RLS policies using `current_setting` fail under the guest |
 | H9 | Low | Deadline cancel may be left pending (next caller statement cancelled) or may swallow a real cancel. | Plausible | fixed (`rt_h9_stale_cancel_after_deadline`); residual: an external cancel landing in the same window is cleared with ours |
 | H10 | Low | After a guest SQL error, SPI is not finished and PG work happens before rethrow without a subtransaction; safe only because every path ends in ERROR. | Code reading | fixed by construction (SPI_finish, `PG_ERROR_CAUGHT` debug assertion); no dedicated test, the invariant is an assertion |
 | H11 | Low | Audit insert runs as extension owner under guest-controlled GUCs (safe today only because all names are qualified). | Code reading | fixed (GUC nest + `search_path=pg_catalog` + SRO on host writes); covered indirectly by `rt_success_writes_audit` and `rt_h1_*`, no dedicated test |
 | H12 | Low | Validation/use TOCTOU, unbounded `os.blob` growth, dead denylist entry, memory GUCs not all forced. | Plausible | mostly fixed (A15 re-validation, forced memory GUCs, denylist entry); open: unbounded `os.blob` growth. No dedicated test. |
+| H13 | Medium | (Review 2) The A14 `RLIMIT_AS` cap was lifted by the subtransaction callback whenever guest SQL entered a plpgsql `EXCEPTION` block, so any function with an exception block (SECURITY INVOKER is enough) defeated H7: 900 MB allocated under a 64 MB cap. | Exploit run (reviewer) + `rt_h13_memory_cap_survives_exception_block` failing before the fix | fixed: the callback restores only on abort of the subtransaction the limit was lowered in, or an enclosing one |
+| H14 | Low (latent) | (Review 2) Parallel workers would run guest SQL without `IN_GUEST`, the denylist hooks or `RLIMIT_AS`. Unreachable today only because SPI with `read_only=false` never plans parallel. | Plausible (0 workers observed) | fixed: `max_parallel_workers_per_gather` and `max_parallel_maintenance_workers` forced to 0. No test: the guest cannot observe its worker count (EXPLAIN, SHOW and `current_setting` are denied). |
+| H15 | Low | (Review 2) Result marshalling runs outside the A14 cap, bounded only by the A13 raw-size budget. Latent: const-folded immutable functions injected by rewrite would bypass both denylist layers (no denylisted function is immutable today). | Code reading | open (hardening) |
