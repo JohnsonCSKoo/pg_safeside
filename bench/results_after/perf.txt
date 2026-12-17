@@ -1,0 +1,166 @@
+--- perf trivial  (samples=22416) ---
+  38.2%  postgres: other
+  14.1%  postgres: memory contexts / caches
+   8.6%  kernel (syscalls, page faults, mmap, scheduler)
+   8.3%  libc (malloc/free/memcpy/read/...)
+   7.9%  postgres: planner
+   5.9%  postgres: executor/SPI/heap/index
+   5.0%  postgres: plancache / invalidation
+   4.4%  postgres: parse (lex/gram/analyze)
+   2.8%  pg_safeside: sys_sql/JSON/bounds/glue
+   1.7%  wasmtime: runtime/instantiate/store/call
+   1.0%  wasmtime: compile (cranelift, validate, emit)
+   0.7%  postgres: commit/WAL/xact
+   0.5%  rust alloc/memcpy
+   0.3%  pg_safeside.so: other
+   0.3%  other: pg_stat_statements.so
+top symbols:
+  4.97%  [[kernel.kallsyms]] __wake_up_common_lock                                                                                         
+  4.20%  [postgres] AllocSetAlloc                                                                                                 
+  3.60%  [postgres] copyObjectImpl                                                                                                
+  2.86%  [postgres] palloc0                                                                                                       
+  2.67%  [postgres] expression_tree_walker_impl                                                                                   
+  2.35%  [postgres] hash_search_with_hash_value                                                                                   
+  2.34%  [postgres] base_yyparse                                                                                                  
+  1.32%  [postgres] pg_strtok                                                                                                     
+  0.87%  [postgres] lappend                                                                                                       
+  0.83%  [postgres] expression_tree_mutator_impl                                                                                  
+  0.82%  [postgres] CheckExprStillValid                                                                                           
+  0.68%  [postgres] core_yylex                                                                                                    
+  0.57%  [postgres] hash_bytes                                                                                                    
+  0.55%  [libc.so.6] malloc                                                                                                        
+  0.54%  [postgres] AllocSetFree                                                                                                  
+  0.49%  [postgres] ResourceOwnerForget                                                                                           
+  0.49%  [postgres] exprType                                                                                                      
+  0.46%  [[kernel.kallsyms]] finish_task_switch.isra.0                                                                                     
+  0.46%  [libc.so.6] 0x000000000018b761                                                                                            
+  0.44%  [postgres] list_copy_deep                                                                                                
+  0.43%  [postgres] get_relation_info                                                                                             
+  0.43%  [postgres] 0x00000000006c6a16                                                                                            
+  0.38%  [postgres] 0x00000000006c69c4                                                                                            
+  0.37%  [postgres] subquery_planner                                                                                              
+  0.35%  [postgres] LockAcquireExtended                                                                                           
+--- perf big  (samples=23022) ---
+  38.9%  postgres: other
+  10.5%  postgres: memory contexts / caches
+  10.0%  libc (malloc/free/memcpy/read/...)
+   8.2%  sha256 (host)
+   8.2%  kernel (syscalls, page faults, mmap, scheduler)
+   5.9%  postgres: planner
+   5.1%  postgres: executor/SPI/heap/index
+   3.3%  postgres: plancache / invalidation
+   3.2%  postgres: parse (lex/gram/analyze)
+   2.2%  pg_safeside: sys_sql/JSON/bounds/glue
+   1.5%  wasmtime: runtime/instantiate/store/call
+   1.1%  wasmtime: compile (cranelift, validate, emit)
+   0.5%  postgres: commit/WAL/xact
+   0.4%  rust alloc/memcpy
+   0.3%  pg_safeside.so: other
+   0.2%  other: pg_stat_statements.so
+top symbols:
+  9.96%  [postgres] pglz_decompress                                                                                               
+  8.21%  [pg_safeside.so] _RNvNtNtCsaFYwocO2Tnf_4sha26sha2563x8613digest_blocks                                                         
+  3.34%  [[kernel.kallsyms]] __wake_up_common_lock                                                                                         
+  3.08%  [postgres] AllocSetAlloc                                                                                                 
+  2.29%  [postgres] copyObjectImpl                                                                                                
+  1.93%  [postgres] palloc0                                                                                                       
+  1.89%  [postgres] hash_search_with_hash_value                                                                                   
+  1.87%  [postgres] expression_tree_walker_impl                                                                                   
+  1.65%  [postgres] base_yyparse                                                                                                  
+  0.91%  [postgres] pg_strtok                                                                                                     
+  0.76%  [libc.so.6] 0x0000000000188a85                                                                                            
+  0.69%  [postgres] expression_tree_mutator_impl                                                                                  
+  0.66%  [libc.so.6] 0x0000000000188d07                                                                                            
+  0.65%  [postgres] lappend                                                                                                       
+  0.60%  [postgres] memcpy@plt                                                                                                    
+  0.50%  [postgres] core_yylex                                                                                                    
+  0.49%  [libc.so.6] malloc                                                                                                        
+  0.48%  [pg_safeside.so] _RNvCselYhWJLcEr3_11pg_safeside8wasm_run                                                                      
+  0.48%  [postgres] CheckExprStillValid                                                                                           
+  0.48%  [postgres] 0x00000000006c6a16                                                                                            
+  0.46%  [postgres] AllocSetFree                                                                                                  
+  0.42%  [postgres] ResourceOwnerForget                                                                                           
+  0.40%  [libc.so.6] 0x0000000000188a3a                                                                                            
+  0.40%  [postgres] get_relation_info                                                                                             
+  0.36%  [postgres] hash_bytes                                                                                                    
+--- perf sql_q1_1000  (samples=23765) ---
+  31.5%  kernel (syscalls, page faults, mmap, scheduler)
+  19.9%  postgres: other
+  12.1%  postgres: parse (lex/gram/analyze)
+   9.5%  postgres: memory contexts / caches
+   8.6%  libc (malloc/free/memcpy/read/...)
+   5.0%  postgres: planner
+   4.0%  pg_safeside: sys_sql/JSON/bounds/glue
+   3.1%  postgres: executor/SPI/heap/index
+   1.6%  pg_safeside.so: other
+   1.3%  wasmtime: runtime/instantiate/store/call
+   1.1%  rust alloc/memcpy
+   1.0%  wasmtime: compile (cranelift, validate, emit)
+   0.5%  other: pg_stat_statements.so
+   0.5%  postgres: plancache / invalidation
+top symbols:
+  8.13%  [postgres] base_yyparse                                                                                                  
+  3.48%  [postgres] AllocSetAlloc                                                                                                 
+  3.21%  [[kernel.kallsyms]] syscall_enter_from_user_mode                                                                                  
+  2.08%  [postgres] palloc0                                                                                                       
+  1.70%  [postgres] core_yylex                                                                                                    
+  1.66%  [pg_safeside.so] _RNvNtCselYhWJLcEr3_11pg_safeside7syscall7run_sql                                                             
+  1.19%  [postgres] expression_tree_walker_impl                                                                                   
+  1.15%  [[kernel.kallsyms]] kmem_cache_alloc                                                                                              
+  0.93%  [[kernel.kallsyms]] _raw_spin_lock                                                                                                
+  0.85%  [[kernel.kallsyms]] __raw_callee_save___pv_queued_spin_unlock                                                                     
+  0.78%  [postgres] AllocSetReset                                                                                                 
+  0.77%  [[kernel.kallsyms]] rcu_read_unlock_strict                                                                                        
+  0.74%  [libc.so.6] 0x00000000000a99ad                                                                                            
+  0.69%  [[kernel.kallsyms]] __do_sys_prlimit64                                                                                            
+  0.69%  [postgres] AllocSetContextCreateInternal                                                                                 
+  0.63%  [libc.so.6] read                                                                                                          
+  0.61%  [pg_safeside.so] _RINvMs9_NtNtCseb0u11hx2vX_8wasmtime7runtime4funcNtB6_8HostFunc21array_call_trampolineNtNtCselYhWJLcEr3_11pg_s
+  0.58%  [[kernel.kallsyms]] strncpy_from_user                                                                                             
+  0.58%  [libc.so.6] malloc                                                                                                        
+  0.56%  [[kernel.kallsyms]] copy_user_enhanced_fast_string                                                                                
+  0.56%  [pg_safeside.so] _RNvNtCselYhWJLcEr3_11pg_safeside4gate6walker                                                                 
+  0.54%  [[kernel.kallsyms]] get_obj_cgroup_from_current                                                                                   
+  0.52%  [[kernel.kallsyms]] mod_objcg_state                                                                                               
+  0.52%  [libc.so.6] __sigsetjmp                                                                                                   
+  0.50%  [[kernel.kallsyms]] memcg_slab_free_hook                                                                                          
+--- perf sql_q100_100  (samples=23700) ---
+  29.4%  postgres: other
+  17.1%  pg_safeside: sys_sql/JSON/bounds/glue
+  14.0%  libc (malloc/free/memcpy/read/...)
+  10.3%  postgres: memory contexts / caches
+  10.0%  postgres: executor/SPI/heap/index
+   6.3%  postgres: parse (lex/gram/analyze)
+   5.6%  kernel (syscalls, page faults, mmap, scheduler)
+   3.0%  postgres: planner
+   1.3%  pg_safeside.so: other
+   1.0%  wasmtime: runtime/instantiate/store/call
+   0.7%  rust alloc/memcpy
+   0.5%  wasmtime: compile (cranelift, validate, emit)
+   0.4%  postgres: plancache / invalidation
+top symbols:
+  5.11%  [pg_safeside.so] _RNvMNtCselYhWJLcEr3_11pg_safeside7syscallNtB2_7JsonOut3put                                                   
+  4.03%  [postgres] base_yyparse                                                                                                  
+  3.71%  [pg_safeside.so] _RNvNtCselYhWJLcEr3_11pg_safeside7syscall7run_sql                                                             
+  3.15%  [postgres] AllocSetAlloc                                                                                                 
+  2.78%  [pg_safeside.so] _RNvMNtCselYhWJLcEr3_11pg_safeside7syscallNtB2_7JsonOut12put_json_str                                         
+  2.36%  [libc.so.6] 0x000000000018b761                                                                                            
+  2.19%  [libc.so.6] __sigsetjmp                                                                                                   
+  1.88%  [postgres] AllocSetReset                                                                                                 
+  1.78%  [ld-linux-x86-64.so.2] __tls_get_addr                                                                                                
+  1.46%  [postgres] AllocSetFree                                                                                                  
+  1.44%  [postgres] heap_form_tuple                                                                                               
+  1.35%  [postgres] core_yylex                                                                                                    
+  1.30%  [postgres] ResourceOwnerForget                                                                                           
+  1.25%  [postgres] palloc0                                                                                                       
+  1.14%  [libc.so.6] 0x0000000000188a46                                                                                            
+  1.10%  [libc.so.6] 0x0000000000188a00                                                                                            
+  1.00%  [postgres] heap_fill_tuple                                                                                               
+  0.93%  [pg_safeside.so] _RNvNtNtCsibd7IIt06XC_11pgrx_pg_sys10submodules12thread_check20assert_active_thread                           
+  0.89%  [postgres] heap_compute_data_size_ext                                                                                    
+  0.88%  [pg_safeside.so] _RINvNtCsd95z4PQ1OFL_9cee_scape9asm_based19call_with_sigsetjmpNCINvNtNtCsibd7IIt06XC_11pgrx_pg_sys10submodules
+  0.84%  [postgres] SPI_getvalue                                                                                                  
+  0.83%  [postgres] expression_tree_walker_impl                                                                                   
+  0.81%  [postgres] getTypeOutputInfo                                                                                             
+  0.78%  [pg_safeside.so] _RINvNtCsd95z4PQ1OFL_9cee_scape9asm_based19call_with_sigsetjmpNCINvNtNtCsibd7IIt06XC_11pgrx_pg_sys10submodules
+  0.67%  [pg_safeside.so] _RNvXs2_NtNtCsiNekjdl96nZ_4core3str5lossyNtB5_10Utf8ChunksNtNtNtNtB9_4iter6traits8iterator8Iterator4next      

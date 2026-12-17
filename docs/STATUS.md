@@ -24,7 +24,7 @@ Running log of decisions, results and confirmed security holes. Newest entries g
 - [x] Red-team suite (61 rt_ + 7 known_gap_ tests; two security reviews)
 - [x] Correctness tests / CI script (`scripts/ci.sh`)
 - [x] Baseline benchmarks (docs/bench.md)
-- [ ] Optimization
+- [x] Optimization (revision 2: module cache, kept host statements, denylist lookups; docs/bench.md "After optimization")
 
 ## Test results
 
@@ -47,6 +47,16 @@ Worst-case compile time through `wasm_run` at the A12 caps (release): 1.65 s, 26
 ### Run 3 (2026-12-17, after security review 2): 88 / 88 pass
 
 Security review 2 (docs/review-security-2.md, independent, exploits run on a scratch cluster) found 11 of 12 fixes holding and **H7 broken** (new H13 below). New test `rt_h13_memory_cap_survives_exception_block` was run against the code before the fix and failed as expected: a 500 MB allocation succeeded under a 64 MB cap, for both a superuser and a member caller. With the fix: 88 / 88 pass (`scripts/ci.sh`; fmt and clippy are warnings only).
+
+### Run 4 (2026-12-17, after optimization O1-O4): 97 / 97 pass
+
+`scripts/ci.sh` (`cargo pgrx test pg17`, library preloaded), run after each step and once more at the end: step 1 (module cache) 94 / 94, step 2 (kept host statements) 96 / 96, step 3 (denylist lookups) 97 / 97, final 97 / 97. The 88 existing tests are unchanged and pass. `cargo fmt` and `cargo clippy` are not installed in the WSL toolchain (the script warns, as before).
+
+New tests (9): `c_cache_second_run_is_a_hit` (hit counter), `c_cache_hit_is_faster_than_compile`, `c_cache_distinct_hash_never_returns_other_module`, `c_cache_disabled_with_zero`, `c_cache_is_bounded_lru`, **`rt_cache_respects_lowered_caps`** (module cached, then `max_function_body_bytes`, `max_functions`, `max_function_locals` and `max_module_bytes` lowered below it: refused with 54000 without touching the cache, runs again from the cache when the cap is restored), `c_host_rows_written_once_per_module_and_once_per_run`, `c_host_statements_survive_invalidation_and_hostile_search_path`, `c_denylist_lookup_matches_old_scan` (new lookups and the old SQL scan resolve identical OID sets, with look-alike functions in another schema).
+
+One flaky failure seen once on an intermediate full run: `rt_memory_grow_loop_traps` ended with the 5 s wall-clock fault instead of 53200 while the machine was loaded. The guest grows memory one page at a time to 64 MB with `memory_reservation(0)`, so each `memory.grow` copies; it takes seconds on this VM. It passed alone and in the next three full runs, and does not touch anything changed here (it was not reproduced); it is a timing-sensitive test, not a regression.
+
+Benchmarks, before and after (docs/bench.md, same cluster and harness; "before" is a re-run of the old code in the same session): warm trivial call 1.198 -> 0.406 ms, 100 KB module 49.7 -> 0.665 ms (75x), first call of a fresh connection 4.18 -> 3.09 ms (trivial), host SPI executor time -24% / -29%, `sys_sql` per-statement cost and loop speed unchanged. No security check was changed. Risks are listed in ARCHITECTURE.md "Optimization (revision 2)".
 
 ## Confirmed security holes
 

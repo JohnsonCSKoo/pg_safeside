@@ -1,0 +1,10 @@
+sys_sql/q1/N=1	n=22846	median_ms=0.497	p95_ms=0.666	p99_ms=0.839	mean_ms=0.522	min_ms=0.397	max_ms=3.847	tps=1904.804130	clients=1	failed=0
+sys_sql/q1/N=10	n=21007	median_ms=0.547	p95_ms=0.693	p99_ms=0.837	mean_ms=0.568	min_ms=0.436	max_ms=2.076	tps=1751.563944	clients=1	failed=0
+sys_sql/q1/N=100	n=11104	median_ms=1.048	p95_ms=1.280	p99_ms=1.476	mean_ms=1.076	min_ms=0.862	max_ms=2.871	tps=926.191365	clients=1	failed=0
+sys_sql/q1/N=1000	n=1921	median_ms=6.159	p95_ms=6.880	p99_ms=7.365	mean_ms=6.205	min_ms=5.171	max_ms=11.326	tps=160.918410	clients=1	failed=0
+sys_sql/q100/N=1	n=20940	median_ms=0.551	p95_ms=0.722	p99_ms=0.947	mean_ms=0.570	min_ms=0.442	max_ms=3.994	tps=1745.949002	clients=1	failed=0
+sys_sql/q100/N=10	n=11741	median_ms=0.990	p95_ms=1.247	p99_ms=1.509	mean_ms=1.018	min_ms=0.870	max_ms=3.810	tps=979.298067	clients=1	failed=0
+sys_sql/q100/N=100	n=2159	median_ms=5.370	p95_ms=6.410	p99_ms=6.988	mean_ms=5.522	min_ms=4.877	max_ms=11.025	tps=180.722259	clients=1	failed=0
+sys_sql/q100/N=1000	n=236	median_ms=48.117	p95_ms=54.183	p99_ms=55.918	mean_ms=48.992	min_ms=46.120	max_ms=59.532	tps=20.423115	clients=1	failed=0
+native_plpgsql_EXECUTE/q1/N=1000	n=3868	median_ms=1.997	p95_ms=2.325	p99_ms=2.615	mean_ms=2.061	min_ms=1.864	max_ms=3.900
+native_plpgsql_EXECUTE/q100/N=1000	n=375	median_ms=21.497	p95_ms=23.073	p99_ms=24.390	mean_ms=21.083	min_ms=18.876	max_ms=27.668

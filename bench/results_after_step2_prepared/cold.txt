@@ -1,0 +1,12 @@
+trivial/lookup_first_stmt	n=300	median_ms=0.472	p95_ms=0.574	p99_ms=0.722	mean_ms=0.481	min_ms=0.373	max_ms=0.882
+trivial/wasm_run_COLD	n=300	median_ms=4.347	p95_ms=4.712	p99_ms=5.130	mean_ms=4.347	min_ms=3.726	max_ms=5.294
+trivial/wasm_run_2nd_call	n=300	median_ms=0.587	p95_ms=0.725	p99_ms=0.779	mean_ms=0.591	min_ms=0.449	max_ms=0.910
+trivial/wasm_run_3rd_call	n=300	median_ms=0.538	p95_ms=0.643	p99_ms=0.722	mean_ms=0.539	min_ms=0.413	max_ms=0.829
+big/lookup_first_stmt	n=300	median_ms=0.467	p95_ms=0.601	p99_ms=0.710	mean_ms=0.481	min_ms=0.390	max_ms=1.007
+big/wasm_run_COLD	n=300	median_ms=51.492	p95_ms=56.817	p99_ms=59.539	mean_ms=52.338	min_ms=48.267	max_ms=64.789
+big/wasm_run_2nd_call	n=300	median_ms=0.819	p95_ms=1.005	p99_ms=1.394	mean_ms=0.833	min_ms=0.657	max_ms=1.513
+big/wasm_run_3rd_call	n=300	median_ms=0.738	p95_ms=1.001	p99_ms=1.112	mean_ms=0.766	min_ms=0.604	max_ms=1.395
+trivial/noop_first_stmt	n=300	median_ms=0.466	p95_ms=0.580	p99_ms=0.654	mean_ms=0.478	min_ms=0.377	max_ms=0.833
+trivial/noop_2nd_stmt	n=300	median_ms=0.113	p95_ms=0.146	p99_ms=0.205	mean_ms=0.112	min_ms=0.068	max_ms=0.261
+big/noop_first_stmt	n=300	median_ms=0.463	p95_ms=0.581	p99_ms=0.648	mean_ms=0.475	min_ms=0.385	max_ms=0.725
+big/noop_2nd_stmt	n=300	median_ms=0.113	p95_ms=0.148	p99_ms=0.183	mean_ms=0.110	min_ms=0.072	max_ms=0.224

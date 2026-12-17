@@ -61,6 +61,7 @@ fn main() -> Result<()> {
     stats("wasmparser validate_all trivial", time(200, || wasmparser::Validator::new().validate_all(&trivial).unwrap()));
     stats("wasmparser validate_all big", time(200, || wasmparser::Validator::new().validate_all(&big).unwrap()));
 
+    precheck_stats(&trivial, &big);
     stats("Module::new trivial (ext config)", time(200, || Module::new(&engine, &trivial).unwrap()));
     stats("Module::new big    (ext config)", time(40, || Module::new(&engine, &big).unwrap()));
     stats("Module::new big    (default config: no fuel/epoch)", time(40, || Module::new(&dflt, &big).unwrap()));
@@ -112,4 +113,47 @@ fn main() -> Result<()> {
         stats("loop10m exec, default Config (no fuel, no epoch, guard pages)", t);
     }
     Ok(())
+}
+
+/// Copy of `pg_safeside/src/engine.rs::precheck` (the A12 caps pre-pass, no validation, no
+/// codegen). Run on every `wasm_run` call, also on module-cache hits.
+fn precheck(bytes: &[u8], max_functions: u64, max_body: u64, max_locals: u64) -> std::result::Result<(), String> {
+    use wasmparser::{Parser, Payload};
+    let mut bodies: u64 = 0;
+    let mut declared: u64 = 0;
+    for payload in Parser::new(0).parse_all(bytes) {
+        match payload.map_err(|e| e.to_string())? {
+            Payload::TypeSection(r) if r.count() > 10_000 => return Err("types".into()),
+            Payload::ImportSection(r) if r.count() > 10_000 => return Err("imports".into()),
+            Payload::ExportSection(r) if r.count() > 10_000 => return Err("exports".into()),
+            Payload::GlobalSection(r) if r.count() > 10_000 => return Err("globals".into()),
+            Payload::ElementSection(r) if r.count() > 10_000 => return Err("elements".into()),
+            Payload::DataSection(r) if r.count() > 10_000 => return Err("data".into()),
+            Payload::FunctionSection(r) => {
+                declared += r.count() as u64;
+                if declared > max_functions { return Err("functions".into()); }
+            }
+            Payload::CodeSectionStart { count, .. } if count as u64 > max_functions => return Err("bodies".into()),
+            Payload::CodeSectionEntry(body) => {
+                bodies += 1;
+                if bodies > max_functions { return Err("bodies".into()); }
+                let r = body.range();
+                if (r.end - r.start) as u64 > max_body { return Err("body bytes".into()); }
+                let mut total: u64 = 0;
+                for l in body.get_locals_reader().map_err(|e| e.to_string())? {
+                    let (n, _) = l.map_err(|e| e.to_string())?;
+                    total += n as u64;
+                    if total > max_locals { return Err("locals".into()); }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn precheck_stats(trivial: &[u8], big: &[u8]) {
+    stats("precheck (A12 caps pre-pass) trivial", time(500, || precheck(trivial, 10_000, 131_072, 10_000).unwrap()));
+    stats("precheck (A12 caps pre-pass) big", time(500, || precheck(big, 10_000, 131_072, 10_000).unwrap()));
 }

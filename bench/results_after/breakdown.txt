@@ -1,0 +1,16 @@
+== pg_stat_statements, module=trivial (warm, 1 client, track=all) ==
+transactions: 34497
+1.00	321.1	321.1	SELECT wasm_run((SELECT bytes FROM bench.mods WHERE name = $1), $2, $3)
+1.00	50.4	50.4	WITH b AS (INSERT INTO os.blob (hash, bytes, size) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING) INSERT INTO os.
+2.00	6.9	13.9	SELECT EXISTS (SELECT $2 FROM pg_catalog.pg_roles r WHERE (r.rolsuper OR r.rolbypassrls OR r.rolreplication OR
+1.00	8.4	8.4	INSERT INTO os.audit (pid, owner_role, invoker, module_hash, entry, fuel_budget, fuel_used, sql_calls, status,
+1.00	3.0	3.0	SELECT $2 FROM ONLY "os"."blob" x WHERE "hash" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+1.00	2.8	2.8	SELECT extowner FROM pg_catalog.pg_extension WHERE extname OPERATOR(pg_catalog.=) $1
+== pg_stat_statements, module=big (warm, 1 client, track=all) ==
+transactions: 21625
+1.00	571.8	571.8	SELECT wasm_run((SELECT bytes FROM bench.mods WHERE name = $1), $2, $3)
+1.00	83.2	83.2	WITH b AS (INSERT INTO os.blob (hash, bytes, size) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING) INSERT INTO os.
+2.00	8.7	17.5	SELECT EXISTS (SELECT $2 FROM pg_catalog.pg_roles r WHERE (r.rolsuper OR r.rolbypassrls OR r.rolreplication OR
+1.00	10.3	10.3	INSERT INTO os.audit (pid, owner_role, invoker, module_hash, entry, fuel_budget, fuel_used, sql_calls, status,
+1.00	3.6	3.6	SELECT $2 FROM ONLY "os"."blob" x WHERE "hash" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+1.00	3.3	3.3	SELECT extowner FROM pg_catalog.pg_extension WHERE extname OPERATOR(pg_catalog.=) $1

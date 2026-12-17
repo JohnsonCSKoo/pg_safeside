@@ -1,0 +1,25 @@
+module sizes: trivial=36 big=100990 loop10m=72
+FIRST USE in fresh process: Engine::new=83.1 us  Module::new(trivial)=859.3 us  Store+instantiate=7.7 us  (2nd Module::new(trivial)=487.4 us)
+Engine::new (ext config)                                   n=50    median=      1.2 us  p95=      1.7 us  min=      1.1 us
+wasmparser validate_all trivial                            n=200   median=      1.6 us  p95=      2.1 us  min=      1.5 us
+wasmparser validate_all big                                n=200   median=    299.5 us  p95=    347.5 us  min=    262.3 us
+precheck (A12 caps pre-pass) trivial                       n=500   median=      0.2 us  p95=      0.2 us  min=      0.2 us
+precheck (A12 caps pre-pass) big                           n=500   median=      3.4 us  p95=      3.4 us  min=      3.4 us
+Module::new trivial (ext config)                           n=200   median=    437.5 us  p95=    567.9 us  min=    355.2 us
+Module::new big    (ext config)                            n=40    median=  43746.1 us  p95=  46630.4 us  min=  41982.8 us
+Module::new big    (default config: no fuel/epoch)         n=40    median=  28418.0 us  p95=  30796.9 us  min=  26195.8 us
+Module::new big    (ext config, opt_level=none)            n=40    median=  36309.5 us  p95=  39411.2 us  min=  32228.8 us
+Module::new big    (ext config, opt_level=speed_and_size)  n=40    median=  43986.1 us  p95=  47435.6 us  min=  42127.9 us
+Store::new + set_fuel/epoch (no instantiate)               n=500   median=      0.1 us  p95=      0.1 us  min=      0.1 us
+instantiate trivial (fresh Store, ext config)              n=500   median=      0.4 us  p95=      0.5 us  min=      0.4 us
+instantiate big     (fresh Store, ext config)              n=500   median=      1.1 us  p95=      1.2 us  min=      1.0 us
+instantiate trivial (fresh Store, DEFAULT config: guard pages) n=500   median=      0.4 us  p95=      0.4 us  min=      0.4 us
+instantiate+call trivial (ext config)                      n=500   median=      0.6 us  p95=      0.7 us  min=      0.6 us
+serialized big module: 179736 bytes
+Module::deserialize big (cache hit cost)                   n=200   median=     45.6 us  p95=     53.0 us  min=     45.0 us
+Module::deserialize trivial                                n=500   median=     11.3 us  p95=     13.9 us  min=     11.1 us
+loop10m exec, fuel+epoch (ext) (result=10000000 fuel_used=140000002) n=30    median=   5888.4 us  p95=   6671.3 us  min=   5653.8 us
+loop10m exec, epoch only (result=10000000 fuel_used=0)     n=30    median=   7168.3 us  p95=   8756.9 us  min=   4652.6 us
+loop10m exec, fuel only (result=10000000 fuel_used=140000002) n=30    median=   4922.5 us  p95=   5605.5 us  min=   4828.0 us
+loop10m exec, neither (result=10000000 fuel_used=0)        n=30    median=   4048.6 us  p95=   4417.7 us  min=   2925.1 us
+loop10m exec, default Config (no fuel, no epoch, guard pages) n=30    median=   2980.8 us  p95=   3278.0 us  min=   2928.7 us

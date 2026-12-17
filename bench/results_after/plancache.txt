@@ -1,0 +1,5 @@
+200 plans/round_before_1	n=40	median_ms=19.465	p95_ms=23.803	p99_ms=24.677	mean_ms=20.425	min_ms=18.224	max_ms=24.918
+200 plans/round_before_2	n=40	median_ms=2.321	p95_ms=2.708	p99_ms=2.880	mean_ms=2.384	min_ms=2.089	max_ms=2.943
+200 plans/wasm_run_with_200_cached_plans	n=40	median_ms=0.702	p95_ms=0.865	p99_ms=1.164	mean_ms=0.714	min_ms=0.573	max_ms=1.304
+200 plans/round_after_1_replans_all	n=40	median_ms=19.426	p95_ms=22.190	p99_ms=23.357	mean_ms=19.729	min_ms=17.507	max_ms=23.376
+200 plans/round_after_2	n=40	median_ms=2.316	p95_ms=2.720	p99_ms=2.901	mean_ms=2.363	min_ms=2.057	max_ms=2.942

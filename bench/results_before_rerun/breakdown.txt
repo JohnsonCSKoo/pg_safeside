@@ -1,0 +1,20 @@
+== pg_stat_statements, module=trivial (warm, 1 client, track=all) ==
+transactions: 11966
+1.00	1115.5	1115.5	SELECT wasm_run((SELECT bytes FROM bench.mods WHERE name = $1), $2, $3)
+1.00	54.7	54.7	INSERT INTO os.process (owner_role, module_hash, fuel_budget, entry, invoker) VALUES ($1::pg_catalog.name, $2,
+2.00	9.5	19.1	SELECT EXISTS (SELECT $2 FROM pg_catalog.pg_roles r WHERE (r.rolsuper OR r.rolbypassrls OR r.rolreplication OR
+1.00	10.4	10.4	INSERT INTO os.audit (pid, owner_role, invoker, module_hash, entry, fuel_budget, fuel_used, sql_calls, status,
+1.00	8.9	8.9	INSERT INTO os.blob (hash, bytes, size) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+2.00	3.3	6.6	SELECT extowner FROM pg_catalog.pg_extension WHERE extname OPERATOR(pg_catalog.=) $1
+1.00	4.1	4.1	SELECT $2 FROM ONLY "os"."blob" x WHERE "hash" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+0.00	526.1	0.0	SELECT p.oid, p.proname::pg_catalog.text, p.pronamespace FROM pg_catalog.pg_proc p WHERE p.pronamespace OPERAT
+== pg_stat_statements, module=big (warm, 1 client, track=all) ==
+transactions: 303
+1.00	49387.0	49387.0	SELECT wasm_run((SELECT bytes FROM bench.mods WHERE name = $1), $2, $3)
+1.00	82.3	82.3	INSERT INTO os.process (owner_role, module_hash, fuel_budget, entry, invoker) VALUES ($1::pg_catalog.name, $2,
+2.00	12.4	24.8	SELECT EXISTS (SELECT $2 FROM pg_catalog.pg_roles r WHERE (r.rolsuper OR r.rolbypassrls OR r.rolreplication OR
+1.00	22.8	22.8	INSERT INTO os.blob (hash, bytes, size) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+1.00	15.6	15.6	INSERT INTO os.audit (pid, owner_role, invoker, module_hash, entry, fuel_budget, fuel_used, sql_calls, status,
+2.00	7.1	14.1	SELECT extowner FROM pg_catalog.pg_extension WHERE extname OPERATOR(pg_catalog.=) $1
+1.00	5.9	5.9	SELECT $2 FROM ONLY "os"."blob" x WHERE "hash" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x
+0.00	612.9	2.0	SELECT p.oid, p.proname::pg_catalog.text, p.pronamespace FROM pg_catalog.pg_proc p WHERE p.pronamespace OPERAT

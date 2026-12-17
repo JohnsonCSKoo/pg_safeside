@@ -1,0 +1,4 @@
+{"pid": 2431496, "result": 10000000, "fuel_used": 140000002, "sql_calls": 0, "elapsed_ms": 5}
+{"pid": 2431497, "result": 42, "fuel_used": 2, "sql_calls": 0, "elapsed_ms": 0}
+loop10m/wasm_run	n=2635	median_ms=7.416	p95_ms=8.514	p99_ms=9.013	mean_ms=7.575	min_ms=6.903	max_ms=10.368	tps=131.857957	clients=1	failed=0
+trivial/wasm_run	n=8341	median_ms=1.157	p95_ms=1.435	p99_ms=1.696	mean_ms=1.193	min_ms=1.005	max_ms=2.787	tps=836.100167	clients=1	failed=0

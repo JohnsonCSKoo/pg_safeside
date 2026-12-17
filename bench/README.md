@@ -76,3 +76,9 @@ Interactive: `psql -h /home/pgdev/bench-sock -p 55417 -U pgdev bench`.
 - Timing runs set `pg_stat_statements.track = none`; only the `breakdown` step turns on `track = all`.
 - Caller is the `pgdev` superuser unless stated; `bench_user` (member of `safeside_user`) is used for the
   non-superuser comparison.
+
+## Re-running after a code change
+
+- `bench/build.sh` touches the sources before `cargo pgrx package`: cargo judges freshness by mtime, and a checkout older than the previous build would otherwise be skipped and the old library benchmarked (this happened once, see docs/bench.md "After optimization").
+- Set `RESULTS_DIR=/path` to write the raw summaries somewhere other than `bench/results/` (the baseline). Directories used for the optimization run: `results_after/` (final code; `conc_rerun.txt` replaces the stalled `conc` data point), `results_after_step1_cache/` and `results_after_step2_prepared/` (warm and cold only, per step) and `results_before_rerun/` (old code, same session).
+- Check that the installed library is the new one before measuring: `psql -c 'SHOW pg_safeside.module_cache_mb'` (exists from the module cache on).

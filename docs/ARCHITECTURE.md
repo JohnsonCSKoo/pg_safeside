@@ -261,3 +261,41 @@ Peak RSS of the harness process while compiling these was about 145 MB. Worst ca
 | `br_table`, 1 / 8 bodies | 59 KiB / 474 KiB | 8 ms / 34 ms | 31 / 32 MB |
 
 These agree with the standalone numbers (the extra few ms are SQL, the caps pre-pass and SHA-256). Worst case found at the caps: **about 1.7 s of uncancellable CPU and about 265 MB peak RSS per call** (the earlier "100-150 MB" estimate was too low: that was the harness process before the engine and the backend's baseline). Still a residual risk, as described above.
+
+## Optimization (revision 2)
+
+Decisions O1-O4 follow the ranked hotspots in docs/bench.md. Numbers are in the "After optimization" section there.
+None of them changes a security check: `ResetPlanCache()` at sandbox entry, the `RLIMIT_AS` guard around SPI, the A1 and A15 role validation, the GUC nest and rollback, the denylist hooks and the `wasmparser` caps pre-pass are untouched. `ResetPlanCache()` was measured, not changed (see "What did not improve" in bench.md).
+
+### O1. Per-backend compiled-module cache (new GUC `pg_safeside.module_cache_mb`)
+
+- **What.** `modcache.rs` keeps `sha256(module bytes) -> wasmtime::Module` in a per-process `HashMap`, behind a `Mutex` that is never held across a call that can raise an ERROR. A hit clones the `Module` (an `Arc`); a miss compiles as before and inserts.
+- **Bound.** LRU by an estimated size: the compiled image length (`Module::image_range`) plus the wasm length plus 4 KiB of fixed overhead. `module_cache_mb` (SUSET, default 64, 0 to 4096) is the budget; `0` disables the cache and drops everything it holds. The GUC is read on every call, so lowering it evicts at once. A module whose estimate exceeds the whole budget is compiled and not cached. The estimate ignores wasmtime's per-module metadata beyond the 4 KiB constant, so real use can exceed the budget by some tens of percent. Worst case across a cluster is `module_cache_mb * max_connections`.
+- **Never persisted.** Compiled code is not serialized, not written to `os.blob` or any file, and not read back: `Module::serialize` / `Module::deserialize` are not used anywhere in the crate. Native code loaded from a tamperable source would be code execution in the backend. The cache is not shared between processes (each backend compiles its own, with its own `Engine`).
+- **Caps still apply on every call.** The order in `wasm_run` is unchanged: input caps, `wasmparser` caps pre-pass on this call's bytes, role validation, then compile-or-lookup. A module cached under the old caps is therefore refused with 54000 once `max_function_body_bytes`, `max_functions`, `max_function_locals` or `max_module_bytes` is lowered below it (`rt_cache_respects_lowered_caps`). The pre-pass is cheap (measured 0.2 us for a 36-byte module and 3.4 us for the 100 KB one, see bench.md), so it is not skipped on hits.
+- **Key.** The SHA-256 of the bytes, the same value as `os.blob.hash`. The entry also records the wasm length and a hit requires it to match, as a sanity check. A different module has a different hash and never gets another module's entry (`c_cache_distinct_hash_never_returns_other_module`). Modules that fail to compile are never cached.
+- **What is cached is only the compiled artifact.** `os.blob` and `os.process` are still written on every call, and the role is still validated twice. The cache cannot make a call succeed that would fail validation, caps, or the host writes.
+
+### O2. No instance reuse (decided, not implemented)
+
+A fresh `Store` and a fresh `Instance` are created on every run. Instantiation measured 0.5 to 1.2 microseconds, so reuse would save nothing visible, and a reused instance would carry linear memory, globals, tables and fuel state from one caller to the next. This stays so.
+
+### O3. Host bookkeeping through kept plans
+
+- **What.** `host.rs` prepares the role-validation query, the extension-owner lookup, a merged blob + process insert (`WITH b AS (INSERT INTO os.blob ... ON CONFLICT DO NOTHING) INSERT INTO os.process ... RETURNING pid`) and the audit insert once per backend with `SPI_prepare` + `SPI_keepplan` (through pgrx `prepare` / `keep`) and runs them with parameters. Before, every run parsed and planned 8 statements.
+- **Same scope rules.** Everything still runs inside `sandbox::host_scope` (own GUC nest level, `search_path = pg_catalog`), the writes still as the extension owner with `SECURITY_LOCAL_USERID_CHANGE | SECURITY_RESTRICTED_OPERATION`, and never while `IN_GUEST` is set. All names stay schema-qualified. `c_host_statements_survive_invalidation_and_hostile_search_path` cover a decoy `search_path`.
+- **Invalidation.** A kept plan is a plan-cache entry. Relcache and syscache invalidations, DDL on `os.*`, a different `search_path` and every `ResetPlanCache()` mark it stale, and the next execution re-analyzes and re-plans from the stored raw parse tree. No code of ours is needed and nothing is reused unchecked. If preparing fails nothing is stored and the next call prepares again. Plans are leaked on purpose (they live as long as the backend).
+- **Merged lookups.** The extension owner is looked up once per run (was twice) and reused for the audit insert. The merged blob + process statement replaces two. Both role validations are kept (the first in `wasm_run`, A15 in `Sandbox::enter`), each now one prepared query. They were not replaced with syscache calls: `pg_has_role(..., 'MEMBER')` over `pg_roles` handles the transitive and INHERIT FALSE cases exactly as before, and a hand-written membership walk would be new security code for a few microseconds.
+- **Limit of the gain.** `ResetPlanCache()` at sandbox entry invalidates the kept plans every run, so each statement is re-analyzed and re-planned once per run; what is saved is the raw parse and `SPI_prepare` work, the second plan of the validation query, and the duplicate owner lookup.
+
+### O4. Denylist resolution by catalog lookups
+
+- **What.** `gate::refresh_denylist` no longer runs a `SELECT ... FROM pg_proc` through SPI. Exact names (`EXACT`, `pg_stat_statements_reset`, `wasm_run`) use `SearchSysCacheList1(PROCNAMEARGSNSP, name)`, which returns every overload in every schema. Prefixes (`PREFIX`, `dblink`) use one range scan of the `(proname, proargtypes, pronamespace)` index per prefix (`proname >= prefix`, stop at the first name without the prefix; if the scan is not an index scan, for example with `ignore_system_indexes`, it reads to the end instead of stopping). Every candidate still goes through `denied_name(name, in_pg_catalog)`, so the rules are the same as before.
+- **Same invalidation.** The `PROCOID` syscache callback still sets the dirty flag; the next `wasm_run` re-resolves outside the guest. If the lookup raises an ERROR the flag is set again.
+- **Equivalence is tested.** `c_denylist_lookup_matches_old_scan` runs the old SQL and the new lookups on the same catalog, with look-alike functions in another schema (`dblink*`, `wasm_run`, `pg_stat_statements_reset` outside `pg_catalog` are listed; `lo_*`, `pg_advisory*` and `set_config` outside `pg_catalog` are not), and requires identical OID sets.
+
+### Not done
+
+- `/proc/self/statm` is still read per `sys_sql` statement, because the `RLIMIT_AS` limit must track current usage. Left as is.
+- `ResetPlanCache()` stays.
+- Sharing compiled code between backends was rejected (O1: never deserialize).

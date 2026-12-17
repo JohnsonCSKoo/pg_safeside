@@ -1,0 +1,11 @@
+trivial/lookup_baseline	n=175610	median_ms=0.047	p95_ms=0.092	p99_ms=0.140	mean_ms=0.056	min_ms=0.000	max_ms=4.086	tps=17564.895252	clients=1	failed=0
+big/lookup_baseline	n=170200	median_ms=0.047	p95_ms=0.094	p99_ms=0.138	mean_ms=0.056	min_ms=0.000	max_ms=2.230	tps=17023.159277	clients=1	failed=0
+trivial/sha256_only	n=174695	median_ms=0.048	p95_ms=0.092	p99_ms=0.133	mean_ms=0.056	min_ms=0.000	max_ms=2.947	tps=17473.591589	clients=1	failed=0
+big/sha256_only	n=47912	median_ms=0.190	p95_ms=0.281	p99_ms=0.396	mean_ms=0.207	min_ms=0.160	max_ms=3.655	tps=4793.823676	clients=1	failed=0
+trivial/wasm_run	n=43963	median_ms=0.427	p95_ms=0.593	p99_ms=0.788	mean_ms=0.452	min_ms=0.306	max_ms=3.419	tps=2199.261832	clients=1	failed=0
+big/wasm_run	n=44640	median_ms=0.644	p95_ms=0.821	p99_ms=1.066	mean_ms=0.667	min_ms=0.485	max_ms=5.897	tps=1488.693364	clients=1	failed=0
+trivial/wasm_run(non-superuser caller)	n=41040	median_ms=0.456	p95_ms=0.650	p99_ms=0.883	mean_ms=0.484	min_ms=0.320	max_ms=6.219	tps=2053.142077	clients=1	failed=0
+big/wasm_run(non-superuser caller)	n=44661	median_ms=0.642	p95_ms=0.850	p99_ms=1.109	mean_ms=0.667	min_ms=0.494	max_ms=11.459	tps=1489.417605	clients=1	failed=0
+trivial/wasm_run(synchronous_commit=on)	n=9551	median_ms=1.966	p95_ms=2.195	p99_ms=4.076	mean_ms=2.085	min_ms=1.270	max_ms=12.080	tps=478.560457	clients=1	failed=0
+trivial/hostsim_plain_sql(superuser)	n=28058	median_ms=0.321	p95_ms=0.521	p99_ms=0.686	mean_ms=0.354	min_ms=0.263	max_ms=9.308	tps=2808.012847	clients=1	failed=0
+big/hostsim_plain_sql(superuser)	n=11624	median_ms=0.812	p95_ms=1.131	p99_ms=1.481	mean_ms=0.856	min_ms=0.686	max_ms=4.396	tps=1164.485706	clients=1	failed=0

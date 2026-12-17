@@ -228,3 +228,157 @@ all clients upsert the same `os.blob` key and share one sequence. It is CPU-boun
 
 Not hotspots: instantiate (0.5-1.2 us), Store setup (0.1 us), host-side SHA-256 (0.14 ms per 100 KB, about 0.3% of that call), guest role (non-superuser caller is within 3%),
 SQLs that run natively, and multi-client scaling (6.2-6.6x at 8 clients).
+
+## After optimization
+
+Code: branch `safeside` at `1a7a93f` (O1 module cache, O3 kept host statements, O4 denylist lookups; see ARCHITECTURE.md "Optimization (revision 2)"). Same build recipe, cluster, config, guests and drivers as the baseline (release package, PGDG 17.12, port 55417); `bench/run.sh` is unchanged apart from a `RESULTS_DIR` override. Raw output: `bench/results_after/` (final code), `bench/results_after_step1_cache/` and `bench/results_after_step2_prepared/` (warm and cold only, per step), `bench/results_before_rerun/` (the old code, re-run in the same session).
+
+**Before = a re-run of the old code (`9ea14b1`) in the same session as "after"**, because the WSL2 VM drifts by 5-10% between sessions (the re-run's trivial call is 1.20 ms against 1.10 ms in the first baseline). Both are shown where they differ. "Delta" is after against the re-run. The same caveat as the baseline applies: shared desktop VM, treat differences under about 10% as noise.
+
+Two measurement notes. (1) `cargo` decides freshness from file mtimes; worktrees checked out earlier than an existing build were silently skipped on the first attempt and benchmarked the old library (no `module_cache_mb` GUC). The per-step runs were redone after touching the sources, and `bench/build.sh` now does that. (2) The first `conc` run of the final code had one stalled data point (`trivial/c=4`, 516 tx/s with a normal 0.43 ms median, no failures); it was re-run (`results_after/conc_rerun.txt`) and the re-run is used below.
+
+### Headline
+
+| Case (warm, 1 client, median ms) | Before (first baseline / re-run) | After | Delta vs re-run |
+|---|---|---|---|
+| trivial `wasm_run` | 1.098 / 1.198 | **0.406** | -66% (2.9x faster) |
+| ~100 KB `wasm_run` | 47.05 / 49.72 | **0.665** | -98.7% (75x faster) |
+| trivial, non-superuser caller | 1.133 / 1.229 | 0.428 | -65% |
+| ~100 KB, non-superuser caller | 47.47 / 49.42 | 0.681 | -98.6% |
+| trivial, `synchronous_commit = on` | 3.969 / 3.982 | 1.960 | see note below |
+| `sys_sql` `SELECT 1`, N=1 (fixed part) | 1.639 / 1.757 | 0.497 | -72% |
+| `sys_sql` 100 rows, N=1 | 1.916 / 2.040 | 0.551 | -73% |
+| first call in a fresh connection, trivial | 4.04 / 4.175 | **3.088** | -26% |
+| first call in a fresh connection, ~100 KB | 49.83 / 50.73 | 53.82 | no change (still compiles) |
+| first call in a fresh connection, 2nd call, ~100 KB | 46.75 / 47.66 | 0.913 | -98% |
+
+The `synchronous_commit = on` row halved (3.98 to 1.96 ms), but the cache-only build already shows 1.97 ms and the extra 0.4 ms of compile can not explain 2 ms: the rest is the WAL flush latency of this WSL2 disk, which varies between runs. Do not read it as a result of this work.
+
+Where the warm win comes from, cumulatively (same harness, each step built and run separately):
+
+| Build | trivial warm median | ~100 KB warm median | trivial 1st call (cold) | trivial 2nd call |
+|---|---|---|---|---|
+| old code (re-run) | 1.198 | 49.72 | 4.175 | 1.271 |
+| + O1 module cache | 0.488 | 0.731 | 4.409 | 0.620 |
+| + O3 kept host statements | 0.427 | 0.644 | 4.347 | 0.587 |
+| + O4 denylist lookups (final) | 0.406 | 0.665 | **3.088** | 0.591 |
+
+O1 takes 0.71 ms (59%) off the trivial call and 49 ms off the big one. O3 takes a further 0.06 ms (12%): 0.488 to 0.427 in the per-step run, and the final run's 0.406 is in line. Run-to-run noise is about 0.03 ms, so this is small but consistent, and it is confirmed by the pg_stat_statements table below (host executor time -24%). O4 does not touch the warm path at all (0.427 vs 0.406 is noise) and removes 1.26 ms from the first call of a connection.
+
+### 1. Cold start (first `wasm_run` in a fresh connection)
+
+300 samples per row, one `psql` per sample, as before.
+
+| Module | 1st call median / p95: before (re-run) | after | 2nd call: before | after | 3rd call: before | after |
+|---|---|---|---|---|---|---|
+| trivial (36 B) | 4.175 / 4.516 | **3.088 / 3.377** | 1.271 | 0.591 | 1.218 | 0.536 |
+| ~100 KB | 50.725 / 57.146 | 53.817 / 56.131 | 47.659 | 0.913 | 47.550 | 0.856 |
+
+The first-call penalty over a warm call shrank for the trivial module from 2.96 ms to 2.55 ms (3.09 vs 0.54). A first call still pays: one compile (the cache is per backend), the first preparation of the kept statements, first touch of catalogs, and page faults of the 21 MB library. The differential profile of 600 fresh sessions (`results_after/coldperf.txt`) shows 2.5 ms CPU for a session without `wasm_run` and 5.6 ms with it; of the 3.1 ms difference (3.7 ms before), 0.62 ms is the Cranelift compile of the module, 0.66 ms kernel, 0.31 ms libc and about 1.4 ms Postgres catalog, executor and memory-context work. The denylist refresh is no longer visible as a separate item: with the host statements pre-warmed (`results_after/coldhost.txt`), the first `wasm_run` costs 2.34 ms instead of 3.60 ms (re-run of the old code).
+
+### 2. Warm repeated call
+
+pgbench, 1 client, first 20 transactions discarded. "re-run" is the old code in this session.
+
+| Case | n (after) | median: before (first / re-run) | after | p95 before (re-run) / after | throughput before (re-run) / after |
+|---|---|---|---|---|---|
+| trivial `wasm_run` | 46,375 | 1.098 / 1.198 | **0.406** | 1.501 / 0.549 | 814 / 2,320 tx/s |
+| ~100 KB `wasm_run` | 43,306 | 47.05 / 49.72 | **0.665** | 54.17 / 0.832 | 20.0 / 1,444 tx/s |
+| trivial, non-superuser caller | 44,274 | 1.133 / 1.229 | 0.428 | 1.533 / 0.567 | 793 / 2,215 tx/s |
+| ~100 KB, non-superuser caller | 41,531 | 47.47 / 49.42 | 0.681 | 54.37 / 0.926 | 20.1 / 1,385 tx/s |
+| trivial, `synchronous_commit = on` | 9,628 | 3.969 / 3.982 | 1.960 | 4.109 / 2.233 | 234 / 482 tx/s |
+| reference: lookup of the module only | 160,767 | 0.047 / 0.053 | 0.054 | | |
+| reference: `sha256(bytes)` incl. detoast, trivial / 100 KB | 155,677 / 45,443 | 0.050 / 0.189 | 0.055 / 0.203 | | |
+| reference: plain-SQL stand-in for blob + process + audit | 25,019 / 10,835 | 0.355 / 0.888 | 0.358 / 0.889 | | |
+
+The reference rows (not touched by the work) agree within noise, which is the check that the machine did not change between the two runs. The remaining 0.41 ms of the trivial call is, from the profile below, Postgres work: planning and plan-cache revalidation of the host statements, the executor, memory contexts, commit. About 1 us is the wasm itself. The big module costs 0.26 ms more than the trivial one: about 0.15 ms to detoast and hash 100 KB (the reference row), the rest is the 100 KB parameter going through the blob insert (about 30 us more in pg_stat_statements) and the second copy of the bytes; the caps pre-pass is 3.4 microseconds of it.
+
+**Cost of the caps pre-pass on a cache hit** (`bench/engine-bench`, `results_after/engine_bench.txt`; a copy of `engine::precheck`, same limits): **0.2 us** for the 36-byte module and **3.4 us** for the 100 KB module (it parses section headers and function body ranges and locals, no instruction decoding), against 1.6 us / 299.5 us for a full `wasmparser` validation and 395-437 us / 43.7 ms for `Module::new`. So it is cheap enough to run on every call, and it is.
+
+### 3. Breakdown (warm)
+
+**a. Stand-alone harness.** Unchanged (it measures wasmtime, not the extension); the cache turns a hit into an `Arc` clone (no measurable time) instead of a 395 us / 43.7 ms compile. No `Module::deserialize` is used anywhere, so its 12.5 / 52.6 us are not relevant.
+
+**b. pg_stat_statements (`track = all`), host SPI executor time per warm `wasm_run`, microseconds per run:**
+
+| Statement | Calls/run before -> after | trivial before | trivial after | 100 KB before | 100 KB after |
+|---|---|---|---|---|---|
+| `wasm_run` total (as seen by pg_stat_statements) | 1 | 1,115 | **321** | 49,387 | **572** |
+| `INSERT INTO os.process` (before) / `WITH b AS (INSERT INTO os.blob ...) INSERT INTO os.process` (after) | 2 -> 1 | 54.7 + 8.9 = 63.6 | 50.4 | 82.3 + 22.8 = 105.1 | 83.2 |
+| role validation `SELECT EXISTS (...pg_roles...)` | 2 -> 2 | 19.1 | 13.9 | 24.8 | 17.5 |
+| `INSERT INTO os.audit ...` | 1 -> 1 | 10.4 | 8.4 | 15.6 | 10.3 |
+| `SELECT extowner FROM pg_extension ...` | 2 -> 1 | 6.6 | 2.8 | 14.1 | 3.3 |
+| FK check `... FROM ONLY os.blob ... FOR KEY SHARE` | 1 -> 1 | 4.1 | 3.0 | 5.9 | 3.6 |
+| denylist refresh scan of `pg_proc` (once per backend, not per call) | 0 -> gone | 526 per refresh | gone | 613 per refresh | gone |
+| **Sum of host SPI executor time** | 8 -> 6 statements | **103.8** | **78.5** (-24%) | **165.5** | **117.9** (-29%) |
+| Remainder (compile or lookup, instantiate, run, parse/plan, `ResetPlanCache`) | | about 1,012 | about 243 | about 49,222 | about 454 |
+
+Statements per run fell from 8 to 6 (the FK check is the trigger's own internal statement); the other five are kept plans. The baseline's "about 950 us" remainder is now about 243 us for the trivial module: 400 us of compile gone, plus the parse of 8 statements.
+
+**c. perf, flat profile of one backend** (`results_after/perf.txt`, 3 kHz, user + kernel):
+
+| Category (share of backend CPU) | trivial before -> after | 100 KB before -> after |
+|---|---|---|
+| Wasmtime/Cranelift compile | 34.1% -> **1.0%** | 89.2% -> **1.1%** |
+| libc malloc/free/memcpy | 12.5% -> 8.3% | 7.7% -> 10.0% |
+| Postgres total | 41.5% -> **76.2%** (parse 4.4, planner 7.9, plancache 5.0, executor 5.9, memory contexts 14.1, commit 0.7, other 38.2) | 1.0% -> **67.4%** (parse 3.2, planner 5.9, plancache 3.3, executor 5.1, memory contexts 10.5, other 38.9) |
+| Kernel | 5.8% -> 8.6% | 0.4% -> 8.2% |
+| Wasmtime runtime (instantiate, store, call) | 1.6% -> 1.7% | about 0 -> 1.5% |
+| pg_safeside glue and Rust alloc | about 3.5% -> 3.6% | 0.8% -> 2.9% |
+| sha256 | about 0 -> about 0 | 0.1% -> 8.2% |
+
+The shares moved because the denominator shrank 3x (trivial) and 75x (100 KB): what remains is Postgres. For the 100 KB module the call is now 8.2% hashing and 67% Postgres.
+
+### 4. `sys_sql` round trips
+
+One `wasm_run` per transaction, one client; before = re-run of the old code.
+
+| N | `SELECT 1` median / p95: before | after | 100 rows median / p95: before | after |
+|---|---|---|---|---|
+| 1 | 1.757 / 2.114 | **0.497 / 0.666** | 2.040 / 2.432 | **0.551 / 0.722** |
+| 10 | 1.750 / 2.128 | 0.547 / 0.693 | 2.433 / 2.966 | 0.990 / 1.247 |
+| 100 | 2.276 / 2.678 | 1.048 / 1.280 | 6.874 / 8.274 | 5.370 / 6.410 |
+| 1000 | 7.247 / 8.103 | 6.159 / 6.880 | 50.255 / 57.098 | 48.117 / 54.183 |
+| **per call** (slope, N=100 to 1000) | 5.5 us (first baseline 5.0) | **5.7 us** | 48.2 us (46.8) | **47.5 us** |
+| native plpgsql `EXECUTE`, per statement | 1.98 us | 2.00 us | 19.7 us | 21.5 us |
+
+The fixed part dropped by 1.2-1.5 ms; the per-statement cost did not change (and was not meant to: the `/proc/self/statm` read and the three `prlimit64` calls per statement are kept; strace still shows 8 syscalls per `sys_sql`, `results_after/strace.txt`).
+
+### 5. Fuel / CPU loop (10M iterations)
+
+`wasm_run(loop10m)`: 7.416 ms before (first baseline 7.34), **7.323 ms** after. `fuel_used` unchanged (140,000,002). No change, as expected: the loop runs inside wasm. The trivial row in the same step: 1.157 -> 0.430 ms.
+
+### 6. Concurrency (pgbench, N clients, one connection each; final code, from the re-run)
+
+| Module | Clients | median before (re-run) | median after | throughput before | throughput after | scaling vs 1 client (after) |
+|---|---|---|---|---|---|---|
+| trivial | 1 | 1.138 | 0.372 | 848 tx/s | 2,496 tx/s | 1.0x |
+| trivial | 4 | 1.226 | 0.421 | 3,165 | 9,043 | 3.6x |
+| trivial | 8 | 1.407 | 0.533 | 5,370 | 14,263 | 5.7x |
+| ~100 KB | 1 | 49.586 | 0.594 | 20.1 | 1,537 | 1.0x |
+| ~100 KB | 4 | 51.273 | 0.672 | 77.1 | 5,711 | 3.7x |
+| ~100 KB | 8 | 62.505 | 0.835 | 126.3 | 9,227 | 6.0x |
+
+Each backend has its own cache, so every connection compiles the module once and then hits. The old 8-client p50 of 62.5 ms for the big module (compile plus SMT contention) is now 0.84 ms. Scaling is the same shape as before (3.6-3.7x at 4, 5.7-6.0x at 8 on 8 physical cores); no contention shows up even though all clients upsert the same `os.blob` key.
+
+### 7. Plan-cache invalidation (`ResetPlanCache()`), unchanged by design
+
+| Step (200 prepared statements cached in the backend) | before (re-run) | after |
+|---|---|---|
+| executing the 200 statements, plans cached | 2.50 ms | 2.32 ms |
+| `wasm_run(trivial)` with those 200 plans cached | 1.54 ms | **0.70 ms** |
+| executing the 200 statements right after the `wasm_run` (all re-planned) | **17.1 ms** | **19.4 ms** |
+| executing them again | 2.46 ms | 2.32 ms |
+
+The re-plan of the caller's statements after each run (about 73-85 us per statement) is the price of `ResetPlanCache()`; it is not changed and the difference between 17.1 and 19.4 ms is noise-sized. It also limits O3: the kept host plans are invalidated by the same reset on every run, so each of the 4 host statements is re-analyzed and re-planned once per run (from the stored raw parse tree). That is why O3 buys 12% and not more.
+
+### What did not improve, and why
+
+- **`sys_sql` per-statement cost** (5.7 us / 47.5 us): not in scope. The syscalls for the `RLIMIT_AS` guard stay (hotspot 4 is left as it was).
+- **Loop execution speed** (fuel + epoch instrumentation): unchanged, by design.
+- **First call of a connection** is still 3.09 ms for the trivial module and 53.8 ms for the 100 KB one. The cache is per backend and never serialized, so the first run of a module in each connection still compiles. With a connection pooler the cost is paid once per pooled backend; without one, once per connection.
+- **`ResetPlanCache()`** (hotspot 5): measured, not changed. The call is cheap (0.70 ms trivial run with 200 cached plans), the re-plan of the caller's cache costs 17-19 ms per 200 statements.
+- **Commit latency** (hotspot 7): not touched. With `synchronous_commit = on` the call is still about 1.5 ms above the async one even in the best run; `os.process` and `os.audit` still grow without bound.
+- **O3 is small**: -0.06 ms of 0.49 (12%), because of the reset above; the role-validation query still runs twice per call (once before and once at sandbox entry, A15), 7-9 us each.
+- **The blob upsert still sends the whole module** as a parameter on every call (22.8 us + 82.3 us for blob and process before; 83.2 us for the merged statement after, for 100 KB). Skipping it when the blob is known to exist would need a lookup first, and a per-backend "already stored" flag is not safe (the insert can be rolled back); not done.
+- **Memory.** Not measured as RSS. The 100 KB module serializes to 179,736 bytes (engine-bench); if the in-memory image is about that size, the estimate is about 285 KB per such module and the default 64 MB budget holds roughly 220 of them per backend; the budget is per backend, so the cluster-wide ceiling is `module_cache_mb * max_connections`.
