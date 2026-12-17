@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 mod engine;
 mod gate;
+mod memlimit;
 mod sandbox;
 mod syscall;
 
@@ -38,7 +39,11 @@ macro_rules! guc_name {
 static GUEST_ROLE: GucSetting<Option<CString>> =
     GucSetting::<Option<CString>>::new(Some(c"safeside_guest"));
 static MAX_FUEL: GucSetting<f64> = GucSetting::<f64>::new(1e10);
-static MAX_MODULE_BYTES: GucSetting<i32> = GucSetting::<i32>::new(4 * 1024 * 1024);
+static MAX_MODULE_BYTES: GucSetting<i32> = GucSetting::<i32>::new(1024 * 1024);
+static MAX_FUNCTIONS: GucSetting<i32> = GucSetting::<i32>::new(10_000);
+static MAX_FUNCTION_BODY_BYTES: GucSetting<i32> = GucSetting::<i32>::new(128 * 1024);
+static MAX_FUNCTION_LOCALS: GucSetting<i32> = GucSetting::<i32>::new(10_000);
+static MAX_SQL_MEMORY_MB: GucSetting<i32> = GucSetting::<i32>::new(256);
 static MAX_RUNTIME_MS: GucSetting<i32> = GucSetting::<i32>::new(5000);
 static MAX_MEMORY_MB: GucSetting<i32> = GucSetting::<i32>::new(64);
 static MAX_SQL_BYTES: GucSetting<i32> = GucSetting::<i32>::new(65536);
@@ -84,6 +89,38 @@ fn define_gucs() {
         &MAX_MODULE_BYTES,
         1,
         i32::MAX,
+        GucFlags::default(),
+    );
+    define_guc_int(
+        guc_name!("max_functions"),
+        c"Maximum number of functions in a module (checked before compiling)",
+        &MAX_FUNCTIONS,
+        1,
+        1_000_000,
+        GucFlags::default(),
+    );
+    define_guc_int(
+        guc_name!("max_function_body_bytes"),
+        c"Maximum size of one function body in bytes (checked before compiling)",
+        &MAX_FUNCTION_BODY_BYTES,
+        1,
+        i32::MAX,
+        GucFlags::default(),
+    );
+    define_guc_int(
+        guc_name!("max_function_locals"),
+        c"Maximum number of locals in one function (checked before compiling)",
+        &MAX_FUNCTION_LOCALS,
+        0,
+        1_000_000,
+        GucFlags::default(),
+    );
+    define_guc_int(
+        guc_name!("max_sql_memory_mb"),
+        c"Address space one guest statement may add while SPI runs it, in MB (0 disables)",
+        &MAX_SQL_MEMORY_MB,
+        0,
+        1_048_576,
         GucFlags::default(),
     );
     define_guc_int(
@@ -152,14 +189,33 @@ fn define_gucs() {
     );
 }
 
+/// Backstop for A14: whatever happens to the transaction, the address-space limit is back to
+/// normal once it ends. Allocation-free and free of Postgres calls.
+unsafe extern "C-unwind" fn xact_callback(_event: pg_sys::XactEvent::Type, _arg: *mut std::ffi::c_void) {
+    memlimit::restore();
+}
+
+unsafe extern "C-unwind" fn subxact_callback(
+    _event: pg_sys::SubXactEvent::Type,
+    _my: pg_sys::SubTransactionId,
+    _parent: pg_sys::SubTransactionId,
+    _arg: *mut std::ffi::c_void,
+) {
+    memlimit::restore();
+}
+
 #[pg_guard]
 pub extern "C-unwind" fn _PG_init() {
     define_gucs();
     unsafe {
+        gate::PRELOADED.store(pg_sys::process_shared_preload_libraries_in_progress, Ordering::SeqCst);
         pg_sys::MarkGUCPrefixReserved(concat!(env!("CARGO_PKG_NAME"), "\0").as_ptr().cast());
         gate::install_hook();
+        pg_sys::RegisterXactCallback(Some(xact_callback), std::ptr::null_mut());
+        pg_sys::RegisterSubXactCallback(Some(subxact_callback), std::ptr::null_mut());
     }
 }
+
 
 // ---------------------------------------------------------------------------
 // Schema and roles
@@ -253,7 +309,10 @@ fn role_name(oid: pg_sys::Oid) -> String {
     unsafe { CStr::from_ptr(pg_sys::GetUserNameFromId(oid, false)).to_string_lossy().into_owned() }
 }
 
-/// Run `f` as the extension owner (host writes), restoring the previous user id.
+/// Run `f` as the extension owner (host writes) with the security-restricted-operation bit set,
+/// restoring the previous user id afterwards. Must be called inside `sandbox::host_scope` so the
+/// statements run under a pinned `search_path` and are immune to GUCs chosen by the caller or the
+/// guest (A10).
 fn as_extension_owner<R>(f: impl FnOnce() -> R) -> R {
     let owner: pg_sys::Oid = Spi::get_one_with_args::<pg_sys::Oid>(
         "SELECT extowner FROM pg_catalog.pg_extension WHERE extname OPERATOR(pg_catalog.=) $1",
@@ -266,7 +325,11 @@ fn as_extension_owner<R>(f: impl FnOnce() -> R) -> R {
     let mut sec: i32 = 0;
     unsafe {
         pg_sys::GetUserIdAndSecContext(&mut uid, &mut sec);
-        pg_sys::SetUserIdAndSecContext(owner, sec | pg_sys::SECURITY_LOCAL_USERID_CHANGE as i32);
+        pg_sys::SetUserIdAndSecContext(
+            owner,
+            sec | pg_sys::SECURITY_LOCAL_USERID_CHANGE as i32
+                | pg_sys::SECURITY_RESTRICTED_OPERATION as i32,
+        );
     }
     let r = f();
     unsafe { pg_sys::SetUserIdAndSecContext(uid, sec) };
@@ -281,13 +344,18 @@ fn wasm_run(module: &[u8], entry: &str, fuel: i64) -> JsonB {
             format!("{EXT_NAME}: denied: nested wasm_run is not permitted"),
         );
     }
+    // A11: the execution-time denylist hooks only see functions whose FmgrInfo was built after
+    // this library loaded. Without shared_preload_libraries that cannot be guaranteed.
+    if !gate::PRELOADED.load(Ordering::SeqCst) {
+        raise(
+            PgSqlErrorCode::ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("{EXT_NAME}: the library must be loaded through shared_preload_libraries; wasm_run refuses to run"),
+        );
+    }
+    syscall::PG_ERROR_CAUGHT.store(false, Ordering::SeqCst);
     engine::ensure_timeouts();
 
-    // Host work runs with a pinned search_path.
-    let outer_nest = unsafe { pg_sys::NewGUCNestLevel() };
-    sandbox::force_guc("search_path", "pg_catalog");
-
-    // --- input caps (3) ---
+    // --- input caps (3), A12 complexity caps: nothing below touches Postgres state ---
     if fuel < 0 || fuel as f64 > MAX_FUEL.get() {
         raise(
             PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED,
@@ -306,13 +374,32 @@ fn wasm_run(module: &[u8], entry: &str, fuel: i64) -> JsonB {
             format!("{EXT_NAME}: invalid entry point name"),
         );
     }
+    let caps = engine::Caps {
+        max_functions: MAX_FUNCTIONS.get() as u32,
+        max_body_bytes: MAX_FUNCTION_BODY_BYTES.get() as u32,
+        max_locals: MAX_FUNCTION_LOCALS.get() as u32,
+    };
+    match engine::precheck(module, &caps) {
+        Ok(()) => {}
+        Err(engine::Precheck::Limit(m)) => raise(
+            PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+            format!("{EXT_NAME}: module too complex: {m}"),
+        ),
+        Err(engine::Precheck::Invalid(m)) => raise(
+            PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+            format!("{EXT_NAME}: invalid module: {m}"),
+        ),
+    }
 
-    // --- role (A1) ---
+    // --- host reads: denylist OIDs (A11) and role (A1/A15), under a pinned search_path ---
     let role_str = GUEST_ROLE
         .get()
         .map(|c| c.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let owner = match sandbox::validate_role(&role_str) {
+    let owner = match sandbox::host_scope(|| {
+        gate::refresh_denylist();
+        sandbox::validate_role(&role_str)
+    }) {
         Ok(o) => o,
         Err(m) => raise(
             PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE,
@@ -321,7 +408,7 @@ fn wasm_run(module: &[u8], entry: &str, fuel: i64) -> JsonB {
     };
     let invoker = role_name(unsafe { pg_sys::GetUserId() });
 
-    // --- compile (host only; no guest code) ---
+    // --- compile (host only; no guest code; not interruptible, bounded by the A12 caps) ---
     let compiled = match engine::compile(module) {
         Ok(m) => m,
         Err(m) => raise(
@@ -331,29 +418,31 @@ fn wasm_run(module: &[u8], entry: &str, fuel: i64) -> JsonB {
     };
     let hash: Vec<u8> = Sha256::digest(module).to_vec();
 
-    // --- host writes as extension owner (4) ---
-    let pid: i64 = as_extension_owner(|| {
-        Spi::run_with_args(
-            "INSERT INTO os.blob (hash, bytes, size) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-            &[hash.as_slice().into(), module.into(), (module.len() as i32).into()],
-        )
-        .unwrap_or_else(|e| raise(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("{EXT_NAME}: {e}")));
-        Spi::connect_mut(|c| {
-            let t = c.update(
-                "INSERT INTO os.process (owner_role, module_hash, fuel_budget, entry, invoker) \
-                 VALUES ($1::pg_catalog.name, $2, $3, $4, $5::pg_catalog.name) RETURNING pid",
-                None,
-                &[
-                    role_str.as_str().into(),
-                    hash.as_slice().into(),
-                    fuel.into(),
-                    entry.into(),
-                    invoker.as_str().into(),
-                ],
-            )?;
-            Ok::<_, spi::Error>(t.first().get_one::<i64>()?.unwrap_or(0))
+    // --- host writes as extension owner (4), in their own GUC nest level (A10) ---
+    let pid: i64 = sandbox::host_scope(|| {
+        as_extension_owner(|| {
+            Spi::run_with_args(
+                "INSERT INTO os.blob (hash, bytes, size) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                &[hash.as_slice().into(), module.into(), (module.len() as i32).into()],
+            )
+            .unwrap_or_else(|e| raise(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("{EXT_NAME}: {e}")));
+            Spi::connect_mut(|c| {
+                let t = c.update(
+                    "INSERT INTO os.process (owner_role, module_hash, fuel_budget, entry, invoker) \
+                     VALUES ($1::pg_catalog.name, $2, $3, $4, $5::pg_catalog.name) RETURNING pid",
+                    None,
+                    &[
+                        role_str.as_str().into(),
+                        hash.as_slice().into(),
+                        fuel.into(),
+                        entry.into(),
+                        invoker.as_str().into(),
+                    ],
+                )?;
+                Ok::<_, spi::Error>(t.first().get_one::<i64>()?.unwrap_or(0))
+            })
+            .unwrap_or_else(|e| raise(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("{EXT_NAME}: {e}")))
         })
-        .unwrap_or_else(|e| raise(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("{EXT_NAME}: {e}")))
     });
 
     // --- sandbox ---
@@ -366,58 +455,71 @@ fn wasm_run(module: &[u8], entry: &str, fuel: i64) -> JsonB {
         max_sql_calls: MAX_SQL_CALLS.get() as u32,
         max_rows: MAX_ROWS.get() as u32,
         max_result_bytes: MAX_RESULT_BYTES.get() as usize,
+        max_sql_memory_bytes: (MAX_SQL_MEMORY_MB.get() as u64) << 20,
     };
-    let sb = sandbox::Sandbox::enter(
+    // `enter` re-validates the role immediately before switching (A15).
+    let sb = match sandbox::Sandbox::enter(
+        &role_str,
         owner,
         &sandbox::SandboxCfg {
             work_mem_kb: GUEST_WORK_MEM.get(),
             temp_file_limit_kb: GUEST_TEMP_FILE_LIMIT.get(),
             max_runtime_ms: max_runtime,
         },
-    );
+    ) {
+        Ok(sb) => sb,
+        Err(m) => raise(PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE, format!("{EXT_NAME}: {m}")),
+    };
     let res = engine::execute(&compiled, entry, fuel as u64, &cfg, deadline);
-    // Read the deadline flag before disarming; a late DEADLINE firing counts.
+
+    // Leave first: timers disarmed, user id restored, every GUC change of the run rolled back.
+    // After this point Postgres work (the audit insert) runs in a clean state (A10).
+    sb.leave();
+    // H9: read the deadline flag after disarming, whatever fault the run ended with, and clear
+    // only the cancel our own DEADLINE handler raised.
+    let hit = engine::finish_deadline();
     let res = match res {
-        Ok(o) if engine::DEADLINE_HIT.load(Ordering::SeqCst) => {
-            let _ = o;
-            Err(engine::Fault::Deadline)
-        }
+        Ok(_) if hit => Err(engine::Fault::Deadline),
         other => other,
     };
 
     match res {
         Ok(outcome) => {
-            sb.leave_ok();
-            // a deadline that fires between execute() and leave_ok() is cleaned up here
-            if engine::DEADLINE_HIT.swap(false, Ordering::SeqCst) {
-                clear_cancel();
-                fail(engine::Fault::Deadline, pid, &role_str, &hash);
+            // H10: a caught guest SQL error always ends the run in an ERROR (the trap cannot be
+            // handled by the guest), so a success with a caught error is an internal bug. Refuse
+            // to touch Postgres further rather than run host SPI after a caught error.
+            if syscall::PG_ERROR_CAUGHT.load(Ordering::SeqCst) {
+                raise(
+                    PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+                    format!("{EXT_NAME}: internal error: run succeeded after a caught SQL error"),
+                );
             }
             let elapsed = started.elapsed();
             let elapsed_ms = elapsed.as_millis() as i64;
             let secs = elapsed.as_secs_f64();
-            as_extension_owner(|| {
-                Spi::run_with_args(
-                    "INSERT INTO os.audit (pid, owner_role, invoker, module_hash, entry, fuel_budget, \
-                     fuel_used, sql_calls, status, detail, started_at, finished_at) \
-                     VALUES ($1, $2::pg_catalog.name, $3::pg_catalog.name, $4, $5, $6, $7, $8, 'ok', NULL, \
-                     pg_catalog.clock_timestamp() OPERATOR(pg_catalog.-) pg_catalog.make_interval(secs => $9), \
-                     pg_catalog.clock_timestamp())",
-                    &[
-                        pid.into(),
-                        role_str.as_str().into(),
-                        invoker.as_str().into(),
-                        hash.as_slice().into(),
-                        entry.into(),
-                        fuel.into(),
-                        (outcome.fuel_used as i64).into(),
-                        (outcome.sql_calls as i32).into(),
-                        secs.into(),
-                    ],
-                )
-                .unwrap_or_else(|e| raise(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("{EXT_NAME}: {e}")));
+            sandbox::host_scope(|| {
+                as_extension_owner(|| {
+                    Spi::run_with_args(
+                        "INSERT INTO os.audit (pid, owner_role, invoker, module_hash, entry, fuel_budget, \
+                         fuel_used, sql_calls, status, detail, started_at, finished_at) \
+                         VALUES ($1, $2::pg_catalog.name, $3::pg_catalog.name, $4, $5, $6, $7, $8, 'ok', NULL, \
+                         pg_catalog.clock_timestamp() OPERATOR(pg_catalog.-) pg_catalog.make_interval(secs => $9), \
+                         pg_catalog.clock_timestamp())",
+                        &[
+                            pid.into(),
+                            role_str.as_str().into(),
+                            invoker.as_str().into(),
+                            hash.as_slice().into(),
+                            entry.into(),
+                            fuel.into(),
+                            (outcome.fuel_used as i64).into(),
+                            (outcome.sql_calls as i32).into(),
+                            secs.into(),
+                        ],
+                    )
+                    .unwrap_or_else(|e| raise(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("{EXT_NAME}: {e}")));
+                })
             });
-            unsafe { pg_sys::AtEOXact_GUC(true, outer_nest) };
             JsonB(serde_json::json!({
                 "pid": pid,
                 "result": outcome.result,
@@ -426,19 +528,9 @@ fn wasm_run(module: &[u8], entry: &str, fuel: i64) -> JsonB {
                 "elapsed_ms": elapsed_ms,
             }))
         }
-        Err(fault) => {
-            sb.leave_failed();
-            engine::DEADLINE_HIT.store(false, Ordering::SeqCst);
-            if matches!(fault, engine::Fault::Deadline) {
-                clear_cancel();
-            }
-            fail(fault, pid, &role_str, &hash)
-        }
+        // No host SPI on this path (H10): only a LOG line and the ERROR; abort rolls the rest back.
+        Err(fault) => fail(fault, pid, &role_str, &hash),
     }
-}
-
-fn clear_cancel() {
-    unsafe { std::ptr::write_volatile(std::ptr::addr_of_mut!(pg_sys::QueryCancelPending), 0) };
 }
 
 /// LOG the failure and raise the mapped ERROR (A3: everything else rolls back).
@@ -490,6 +582,7 @@ pub mod pg_test {
 
     #[must_use]
     pub fn postgresql_conf_options() -> Vec<&'static str> {
-        vec![]
+        // A11: wasm_run refuses to run unless the library was loaded by the postmaster.
+        vec![concat!("shared_preload_libraries = '", env!("CARGO_PKG_NAME"), "'")]
     }
 }

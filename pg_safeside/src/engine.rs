@@ -29,6 +29,9 @@ static DEADLINE_ID: AtomicI32 = AtomicI32::new(-1);
 /// Set by the DEADLINE timeout handler (or the epoch callback) when the wall
 /// clock limit has expired.
 pub static DEADLINE_HIT: AtomicBool = AtomicBool::new(false);
+/// Set by the DEADLINE handler only when *it* raised `QueryCancelPending` (no other cancel was
+/// already pending). Lets the cleanup after the run clear exactly the cancel we caused (H9).
+static OUR_CANCEL: AtomicBool = AtomicBool::new(false);
 
 // ---------------------------------------------------------------------------
 // Faults
@@ -177,6 +180,8 @@ pub struct RunCfg {
     pub max_sql_calls: u32,
     pub max_rows: u32,
     pub max_result_bytes: usize,
+    /// Extra address space allowed while SPI runs a guest statement (A14); 0 disables.
+    pub max_sql_memory_bytes: u64,
 }
 
 pub struct HostState {
@@ -225,6 +230,81 @@ pub fn compile(bytes: &[u8]) -> Result<Module, String> {
     Module::new(e, bytes).map_err(|e| format!("{e:#}"))
 }
 
+/// Module complexity caps enforced before compiling (A12).
+#[derive(Clone, Copy, Debug)]
+pub struct Caps {
+    pub max_functions: u32,
+    pub max_body_bytes: u32,
+    pub max_locals: u32,
+}
+
+/// Fixed cap for every other countable section (types, imports, exports, globals, data...).
+const MAX_SECTION_ITEMS: u32 = 10_000;
+
+pub enum Precheck {
+    /// A cap was exceeded (SQLSTATE 54000).
+    Limit(String),
+    /// Not a parseable module (SQLSTATE 22023).
+    Invalid(String),
+}
+
+/// Cheap linear pre-pass over the binary with `wasmparser`: no validation and no code
+/// generation, so a module that is too complex is refused before Cranelift sees it.
+/// Compilation itself is not interruptible (no `CHECK_FOR_INTERRUPTS` in Cranelift); these caps
+/// are what bounds its CPU time and memory.
+pub fn precheck(bytes: &[u8], caps: &Caps) -> Result<(), Precheck> {
+    use wasmparser::{Parser, Payload};
+    let lim = |what: &str, got: u64, max: u64| -> Result<(), Precheck> {
+        if got > max {
+            Err(Precheck::Limit(format!("module has {got} {what}, the limit is {max}")))
+        } else {
+            Ok(())
+        }
+    };
+    let mut bodies: u64 = 0;
+    let mut declared: u64 = 0;
+    for payload in Parser::new(0).parse_all(bytes) {
+        let payload = payload.map_err(|e| Precheck::Invalid(e.to_string()))?;
+        match payload {
+            Payload::Version { encoding, .. } => {
+                if !matches!(encoding, wasmparser::Encoding::Module) {
+                    return Err(Precheck::Invalid("not a core module".into()));
+                }
+            }
+            Payload::TypeSection(r) => lim("types", r.count() as u64, MAX_SECTION_ITEMS as u64)?,
+            Payload::ImportSection(r) => lim("imports", r.count() as u64, MAX_SECTION_ITEMS as u64)?,
+            Payload::ExportSection(r) => lim("exports", r.count() as u64, MAX_SECTION_ITEMS as u64)?,
+            Payload::GlobalSection(r) => lim("globals", r.count() as u64, MAX_SECTION_ITEMS as u64)?,
+            Payload::ElementSection(r) => {
+                lim("element segments", r.count() as u64, MAX_SECTION_ITEMS as u64)?
+            }
+            Payload::DataSection(r) => lim("data segments", r.count() as u64, MAX_SECTION_ITEMS as u64)?,
+            Payload::FunctionSection(r) => {
+                declared += r.count() as u64;
+                lim("functions", declared, caps.max_functions as u64)?
+            }
+            Payload::CodeSectionStart { count, .. } => {
+                lim("function bodies", count as u64, caps.max_functions as u64)?
+            }
+            Payload::CodeSectionEntry(body) => {
+                bodies += 1;
+                lim("function bodies", bodies, caps.max_functions as u64)?;
+                let r = body.range();
+                lim("bytes in one function body", r.end - r.start, caps.max_body_bytes as u64)?;
+                let locals = body.get_locals_reader().map_err(|e| Precheck::Invalid(e.to_string()))?;
+                let mut total: u64 = 0;
+                for l in locals {
+                    let (n, _) = l.map_err(|e| Precheck::Invalid(e.to_string()))?;
+                    total += n as u64;
+                    lim("locals in one function", total, caps.max_locals as u64)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Timeouts (A8)
 // ---------------------------------------------------------------------------
@@ -239,6 +319,10 @@ extern "C-unwind" fn tick_handler() {
 extern "C-unwind" fn deadline_handler() {
     DEADLINE_HIT.store(true, Ordering::SeqCst);
     unsafe {
+        // Async-signal-safe: a volatile read and an atomic store.
+        if std::ptr::read_volatile(std::ptr::addr_of!(pg_sys::QueryCancelPending)) == 0 {
+            OUR_CANCEL.store(true, Ordering::SeqCst);
+        }
         std::ptr::write_volatile(std::ptr::addr_of_mut!(pg_sys::QueryCancelPending), 1);
         std::ptr::write_volatile(std::ptr::addr_of_mut!(pg_sys::InterruptPending), 1);
     }
@@ -269,6 +353,7 @@ fn arm_tick() {
 
 pub fn arm_timeouts(max_runtime_ms: i32) {
     DEADLINE_HIT.store(false, Ordering::SeqCst);
+    OUR_CANCEL.store(false, Ordering::SeqCst);
     unsafe {
         pg_sys::enable_timeout_after(timeout_id(&DEADLINE_ID), max_runtime_ms.max(1));
     }
@@ -283,6 +368,28 @@ pub fn disarm_timeouts() {
             pg_sys::disable_timeout(timeout_id(&DEADLINE_ID), false);
         }
     }
+}
+
+/// Called once per run, after the timers are disarmed. Returns whether the wall-clock limit was
+/// hit (whatever fault the run ended with) and clears the `QueryCancelPending` that our own
+/// DEADLINE handler raised (H9). A cancel that was already pending when DEADLINE fired, a
+/// statement timeout, or a shutdown request is left alone so Postgres reports it.
+///
+/// Residual: an external `pg_cancel_backend` that lands after DEADLINE fired in the same window
+/// shares the flag and is cleared with ours (the run itself still fails with 57014).
+pub fn finish_deadline() -> bool {
+    let hit = DEADLINE_HIT.swap(false, Ordering::SeqCst);
+    let ours = OUR_CANCEL.swap(false, Ordering::SeqCst);
+    if hit && ours {
+        let stmt_timeout = unsafe {
+            pg_sys::get_timeout_indicator(pg_sys::TimeoutId::STATEMENT_TIMEOUT, false)
+        };
+        let die = unsafe { std::ptr::read_volatile(std::ptr::addr_of!(pg_sys::ProcDiePending)) != 0 };
+        if !stmt_timeout && !die {
+            unsafe { std::ptr::write_volatile(std::ptr::addr_of_mut!(pg_sys::QueryCancelPending), 0) };
+        }
+    }
+    hit
 }
 
 fn cancel_pending() -> bool {
