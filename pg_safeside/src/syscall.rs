@@ -10,7 +10,8 @@ use crate::gate;
 use pgrx::pg_sys;
 use pgrx::PgTryBuilder;
 use std::ffi::{CStr, CString};
-use std::sync::atomic::Ordering;
+use crate::memlimit;
+use std::sync::atomic::{AtomicBool, Ordering};
 use wasmtime::{Caller, Extern, Memory};
 
 /// Name of the optional guest allocator export.
@@ -129,6 +130,12 @@ fn run_sql(sql: &CStr, cfg: &RunCfg, want_json: bool) -> Result<SqlOut, Fault> {
     let cfg2 = cfg.clone();
     let res = PgTryBuilder::new(|| unsafe { exec(sql, &cfg2, want_json) })
         .catch_others(|e| {
+            // A14: undo the address-space cap before anything else (allocation-free, no PG calls).
+            memlimit::restore();
+            // H10 invariant: from here on the run must end in ERROR. The error is returned as a
+            // `Fault`, wasmtime turns it into an uncatchable trap, and `wasm_run` re-raises. No
+            // host SPI may run after this point; `host_scope` asserts it in debug builds.
+            PG_ERROR_CAUGHT.store(true, Ordering::SeqCst);
             // Restore the context first; nothing else may touch Postgres here.
             unsafe { pg_sys::MemoryContextSwitchTo(old_ctx) };
             Err(fault_from_caught(e))
@@ -141,6 +148,12 @@ fn run_sql(sql: &CStr, cfg: &RunCfg, want_json: bool) -> Result<SqlOut, Fault> {
     res
 }
 
+/// Set once a Postgres error or panic was caught inside `sys_sql` (H10). After it is set the run
+/// can only end in an ERROR: the caught error left LWLocks, buffer pins and the snapshot stack of
+/// the failed statement in place (no subtransaction was used), so Postgres must not be asked to
+/// do any further work (SPI) until transaction abort has cleaned up.
+pub static PG_ERROR_CAUGHT: AtomicBool = AtomicBool::new(false);
+
 fn fault_from_caught(e: pgrx::pg_sys::panic::CaughtError) -> Fault {
     use pgrx::pg_sys::panic::CaughtError::*;
     match e {
@@ -152,15 +165,29 @@ fn fault_from_caught(e: pgrx::pg_sys::panic::CaughtError) -> Fault {
     }
 }
 
+/// Runs inside `PgTryBuilder`: a Postgres ERROR here unwinds out of this function (so no SPI
+/// cleanup is attempted on that path; transaction abort does it).
 unsafe fn exec(sql: &CStr, cfg: &RunCfg, want_json: bool) -> Result<SqlOut, Fault> {
     gate::parse_gate(sql)?;
 
     if pg_sys::SPI_connect() < 0 {
         return Err(Fault::Trap("SPI_connect failed".into()));
     }
+    let r = exec_connected(sql, cfg, want_json);
+    // Every non-error exit leaves the SPI connection (this also frees the tuple table).
+    pg_sys::SPI_finish();
+    r
+}
+
+unsafe fn exec_connected(sql: &CStr, cfg: &RunCfg, want_json: bool) -> Result<SqlOut, Fault> {
     // Fetch one more than max_rows so truncation is detected rather than silent
     // (a truncated UPDATE .. RETURNING would otherwise be a partial write).
-    let rc = pg_sys::SPI_execute(sql.as_ptr(), false, cfg.max_rows as i64 + 1);
+    let rc = {
+        // A14: only Postgres code runs under the lowered limit (no Rust-heap work).
+        let _cap = memlimit::lower(cfg.max_sql_memory_bytes)
+            .map_err(|m| Fault::Trap(format!("cannot establish the SQL memory limit: {m}")))?;
+        pg_sys::SPI_execute(sql.as_ptr(), false, cfg.max_rows as i64 + 1)
+    };
     if rc < 0 {
         return Err(Fault::Trap(format!("SPI_execute failed ({rc})")));
     }
@@ -175,34 +202,98 @@ unsafe fn exec(sql: &CStr, cfg: &RunCfg, want_json: bool) -> Result<SqlOut, Faul
         }
     }
 
-    let out = if want_json {
-        SqlOut::Json(build_json(cfg, processed as usize)?)
+    if want_json {
+        Ok(SqlOut::Json(build_json(cfg, processed as usize)?))
     } else {
-        SqlOut::Processed(processed)
-    };
-    let tt = pg_sys::SPI_tuptable;
-    if !tt.is_null() {
-        pg_sys::SPI_freetuptable(tt);
+        Ok(SqlOut::Processed(processed))
     }
-    pg_sys::SPI_finish();
-    Ok(out)
 }
 
-fn push_json_str(buf: &mut Vec<u8>, s: &str) {
-    // serde_json::to_writer on a Vec cannot fail.
-    let _ = serde_json::to_writer(&mut *buf, s);
+// ---------------------------------------------------------------------------
+// Result marshalling (A13): budgeted before allocation
+// ---------------------------------------------------------------------------
+
+fn too_big() -> Fault {
+    Fault::Limit("max_result_bytes".into())
 }
+
+/// JSON output buffer that never grows past `limit` and reports allocation failure as a fault
+/// (Rust's default allocator aborts the process instead).
+struct JsonOut {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl JsonOut {
+    fn room(&self) -> usize {
+        self.limit.saturating_sub(self.buf.len())
+    }
+
+    /// Make room for `n` more bytes, failing as soon as the cap would be crossed.
+    fn ensure(&mut self, n: usize) -> Result<(), Fault> {
+        let need = match self.buf.len().checked_add(n) {
+            Some(x) if x <= self.limit => x,
+            _ => return Err(too_big()),
+        };
+        if self.buf.capacity() < need {
+            let target = need.max(self.buf.capacity().saturating_mul(2)).min(self.limit);
+            self.buf
+                .try_reserve_exact(target - self.buf.len())
+                .map_err(|_| Fault::Limit("out of memory while building the result".into()))?;
+        }
+        Ok(())
+    }
+
+    fn put(&mut self, b: &[u8]) -> Result<(), Fault> {
+        self.ensure(b.len())?;
+        self.buf.extend_from_slice(b);
+        Ok(())
+    }
+
+    /// Append `s` as a JSON string (same escaping as `serde_json`), checking the cap per piece.
+    fn put_json_str(&mut self, s: &str) -> Result<(), Fault> {
+        self.put(b"\"")?;
+        let bytes = s.as_bytes();
+        let mut run = 0;
+        for (i, &c) in bytes.iter().enumerate() {
+            let esc: Option<[u8; 6]> = match c {
+                b'"' => Some(*b"\\\"\0\0\0\0"),
+                b'\\' => Some(*b"\\\\\0\0\0\0"),
+                0x08 => Some(*b"\\b\0\0\0\0"),
+                0x0c => Some(*b"\\f\0\0\0\0"),
+                b'\n' => Some(*b"\\n\0\0\0\0"),
+                b'\r' => Some(*b"\\r\0\0\0\0"),
+                b'\t' => Some(*b"\\t\0\0\0\0"),
+                0..=0x1f => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    Some([b'\\', b'u', b'0', b'0', HEX[(c >> 4) as usize], HEX[(c & 15) as usize]])
+                }
+                _ => None,
+            };
+            if let Some(e) = esc {
+                self.put(&bytes[run..i])?;
+                let n = if e[1] == b'u' { 6 } else { 2 };
+                self.put(&e[..n])?;
+                run = i + 1;
+            }
+        }
+        self.put(&bytes[run..])?;
+        self.put(b"\"")
+    }
+}
+
+/// Header bytes of a varlena datum (4-byte header), subtracted from the raw size.
+const VARHDRSZ: usize = 4;
 
 unsafe fn build_json(cfg: &RunCfg, nrows: usize) -> Result<Vec<u8>, Fault> {
-    let limit = cfg.max_result_bytes;
-    let too_big = || Fault::Limit("max_result_bytes".into());
-    let mut buf: Vec<u8> = Vec::with_capacity(256);
-    buf.push(b'[');
+    let mut out = JsonOut { buf: Vec::new(), limit: cfg.max_result_bytes };
+    out.put(b"[")?;
     let tt = pg_sys::SPI_tuptable;
     if !tt.is_null() {
         let tupdesc = (*tt).tupdesc;
         let natts = (*tupdesc).natts;
-        let mut names: Vec<String> = Vec::with_capacity(natts as usize);
+        let mut names: Vec<String> = Vec::new();
+        names.try_reserve(natts as usize).map_err(|_| too_big())?;
         for c in 1..=natts {
             let p = pg_sys::SPI_fname(tupdesc, c);
             names.push(if p.is_null() {
@@ -213,36 +304,54 @@ unsafe fn build_json(cfg: &RunCfg, nrows: usize) -> Result<Vec<u8>, Fault> {
         }
         for r in 0..nrows.min((*tt).numvals as usize) {
             if r > 0 {
-                buf.push(b',');
+                out.put(b",")?;
             }
-            buf.push(b'{');
+            out.put(b"{")?;
             let tuple = *(*tt).vals.add(r);
             for (i, name) in names.iter().enumerate() {
                 if i > 0 {
-                    buf.push(b',');
+                    out.put(b",")?;
                 }
-                push_json_str(&mut buf, name);
-                buf.push(b':');
+                out.put_json_str(name)?;
+                out.put(b":")?;
+
+                // Budget the value before it is detoasted or run through an output function:
+                // `toast_raw_datum_size` reads the (uncompressed) size from the header without
+                // fetching the value. The text form of a varlena is never smaller than its payload
+                // for the types that matter here, so this bounds what the output function allocates.
+                let mut isnull = false;
+                let datum = pg_sys::SPI_getbinval(tuple, tupdesc, i as i32 + 1, &mut isnull);
+                if isnull {
+                    out.put(b"null")?;
+                    continue;
+                }
+                let attr = (*tupdesc).attrs.as_slice(natts as usize).get(i);
+                if attr.map_or(false, |a| a.attlen == -1) {
+                    let raw = pg_sys::toast_raw_datum_size(datum) as usize;
+                    if raw.saturating_sub(VARHDRSZ) > out.room() {
+                        return Err(too_big());
+                    }
+                }
                 let v = pg_sys::SPI_getvalue(tuple, tupdesc, i as i32 + 1);
                 if v.is_null() {
-                    buf.extend_from_slice(b"null");
+                    out.put(b"null")?;
+                    continue;
+                }
+                // The output function already ran; its result is at least as long as the JSON
+                // string's payload, so check before allocating the escaped copy.
+                let bytes = CStr::from_ptr(v).to_bytes();
+                let too_long = bytes.len() > out.room();
+                let res = if too_long {
+                    Err(too_big())
                 } else {
-                    push_json_str(&mut buf, &CStr::from_ptr(v).to_string_lossy());
-                    pg_sys::pfree(v as *mut _);
-                }
-                if buf.len() > limit {
-                    return Err(too_big());
-                }
+                    out.put_json_str(&String::from_utf8_lossy(bytes))
+                };
+                pg_sys::pfree(v as *mut _);
+                res?;
             }
-            buf.push(b'}');
-            if buf.len() > limit {
-                return Err(too_big());
-            }
+            out.put(b"}")?;
         }
     }
-    buf.push(b']');
-    if buf.len() > limit {
-        return Err(too_big());
-    }
-    Ok(buf)
+    out.put(b"]")?;
+    Ok(out.buf)
 }

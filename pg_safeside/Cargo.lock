@@ -821,10 +821,12 @@ checksum = "87951d615e539b79093477ecd12fd25e8870d41a7f842dfb76bbda747f971117"
 name = "pg_safeside"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "pgrx",
  "pgrx-tests",
  "serde_json",
  "sha2 0.10.9",
+ "wasmparser 0.263.0",
  "wasmtime",
  "wat",
 ]
