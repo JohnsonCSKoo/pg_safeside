@@ -299,3 +299,11 @@ A fresh `Store` and a fresh `Instance` are created on every run. Instantiation m
 - `/proc/self/statm` is still read per `sys_sql` statement, because the `RLIMIT_AS` limit must track current usage. Left as is.
 - `ResetPlanCache()` stays.
 - Sharing compiled code between backends was rejected (O1: never deserialize).
+
+### Risks introduced by revision 2
+
+- **Memory per backend.** Up to `module_cache_mb` of compiled code plus metadata per connection, retained until the backend exits; the size is an estimate and can be exceeded by some tens of percent. Set `module_cache_mb = 0` where backends are many and modules are large and distinct.
+- **A cache hit skips compilation, not checks.** Anything that could make compile fail for a given module depends only on the bytes and the fixed `Engine` config, so a hit cannot differ from a fresh compile. If the engine config ever depends on a GUC, the cache key must include it (today it does not).
+- **Kept plans** depend on plan-cache invalidation being complete for the objects they use. They use only `os.*` and `pg_catalog` objects by qualified name, so DDL on them, a `search_path` change and `ResetPlanCache()` all force a re-plan; a test covers DDL and a decoy `search_path`. The merged blob + process statement relies on the FK check running at end of statement (it does for data-modifying CTEs; the existing tests that count blob/process/audit rows cover it).
+- **Denylist range scans** rely on the `(proname, ...)` index order to stop early; a non-index scan falls back to reading everything. That fallback is not exercised by a test.
+- **Timing-sensitive test** `rt_memory_grow_loop_traps` (pre-existing) can fail under heavy machine load; see STATUS.md Run 4.
