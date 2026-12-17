@@ -8,6 +8,6 @@ export PGDATABASE=bench
 export PATH="$PGBIN:$PATH"
 BENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK=/home/pgdev/bench-work        # compiled guests, raw logs (not in the repo)
-RESULTS="$BENCH_DIR/results"
+RESULTS="${RESULTS_DIR:-$BENCH_DIR/results}"
 mkdir -p "$WORK" "$RESULTS"
 FUEL=10000000000
