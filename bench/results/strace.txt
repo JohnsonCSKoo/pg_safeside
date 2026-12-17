@@ -1,0 +1,15 @@
+strace -c of one backend for 3 s while it loops wasm_run(sql_q1_1000); divide calls by the number of sys_sql calls (about prlimit64/3):
+strace: Process 18226 attached
+strace: Process 18226 detached
+% time     seconds  usecs/call     calls    errors syscall
+------ ----------- ----------- --------- --------- ----------------
+ 34.83    0.112519           7     14160           prlimit64
+ 24.40    0.078813           8      9442           read
+ 13.88    0.044838           9      4721           openat
+ 12.34    0.039844           8      4725           close
+ 11.97    0.038674           8      4721           statx
+  1.10    0.003551           8       409           setitimer
+  0.54    0.001738           8       206           getpid
+  0.50    0.001620           7       205           rt_sigreturn
+  0.28    0.000912           4       201           lseek
+  0.04    0.000132          16         8           munmap

@@ -1,0 +1,14 @@
+;; Template. Same as sql_n but exports sys_alloc, so every call marshals the result set as
+;; JSON into guest memory. The allocator always hands out the same 64 KiB buffer (no growth).
+(module
+  (import "env" "sys_sql" (func $sql (param i32 i32) (result i64)))
+  (memory (export "memory") 4)
+  (data (i32.const 1024) "@SQL@")
+  (func (export "sys_alloc") (param $n i32) (result i32) (i32.const 65536))
+  (func (export "run") (result i64)
+    (local $i i32)
+    (loop $l
+      (drop (call $sql (i32.const 1024) (i32.const @LEN@)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $l (i32.lt_u (local.get $i) (i32.const @N@))))
+    (i64.extend_i32_u (local.get $i))))

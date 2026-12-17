@@ -1,0 +1,17 @@
+[package]
+name = "engine-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Stand-alone harness (no Postgres): same wasmtime version/features as pg_safeside.
+[workspace]
+
+[dependencies]
+wasmtime = { version = "=51.0.1", default-features = false, features = ["runtime", "cranelift", "std"] }
+wasmparser = { version = "=0.263.0", default-features = false, features = ["std", "validate"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

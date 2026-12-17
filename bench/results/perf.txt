@@ -1,0 +1,158 @@
+--- perf trivial  (samples=23457) ---
+  34.1%  wasmtime: compile (cranelift, validate, emit)
+  19.9%  postgres: other
+  12.5%  libc (malloc/free/memcpy/read/...)
+   6.7%  postgres: memory contexts / caches
+   5.8%  kernel (syscalls, page faults, mmap, scheduler)
+   5.3%  postgres: parse (lex/gram/analyze)
+   4.8%  postgres: planner
+   3.0%  postgres: executor/SPI/heap/index
+   1.6%  wasmtime: runtime/instantiate/store/call
+   1.5%  postgres: plancache / invalidation
+   1.4%  pg_safeside.so: other
+   1.2%  pg_safeside: sys_sql/JSON/bounds/glue
+   1.1%  rust alloc/memcpy
+   0.3%  other: [vdso]
+   0.3%  postgres: commit/WAL/xact
+   0.2%  other: pg_stat_statements.so
+top symbols:
+  3.23%  [postgres] base_yyparse                                                                                                  
+  2.58%  [pg_safeside.so] _RNvMNtCs87vsGhfd0Tb_9regalloc23ionINtNtB2_15data_structures3EnvINtNtNtCs6sj8OIvzbop_17cranelift_codegen8machi
+  2.14%  [postgres] AllocSetAlloc                                                                                                 
+  2.11%  [[kernel.kallsyms]] __wake_up_common_lock                                                                                         
+  1.70%  [pg_safeside.so] _RNvMNtCs87vsGhfd0Tb_9regalloc23ionINtNtB2_15data_structures3EnvINtNtNtCs6sj8OIvzbop_17cranelift_codegen8machi
+  1.45%  [postgres] expression_tree_walker_impl                                                                                   
+  1.41%  [libc.so.6] malloc                                                                                                        
+  1.38%  [pg_safeside.so] _RNvMs0_NtNtCs6sj8OIvzbop_17cranelift_codegen6egraph9elaborateNtB5_10Elaborator9elaborate                     
+  1.28%  [postgres] palloc0                                                                                                       
+  1.13%  [postgres] core_yylex                                                                                                    
+  1.01%  [postgres] hash_search_with_hash_value                                                                                   
+  0.95%  [pg_safeside.so] _RNvMs2_NtNtCs6sj8OIvzbop_17cranelift_codegen8machinst5vcodeINtB5_5VCodeNtNtNtNtNtNtB9_3isa3x645lower4isle14ge
+  0.84%  [pg_safeside.so] _RINvNtNtCs6sj8OIvzbop_17cranelift_codegen8machinst7compile7compileNtNtNtB6_3isa3x6410X64BackendEB6_          
+  0.77%  [postgres] copyObjectImpl                                                                                                
+  0.75%  [libc.so.6] cfree                                                                                                         
+  0.72%  [pg_safeside.so] _RNvMs8_NtNtCs87vsGhfd0Tb_9regalloc23ion15data_structuresNtB5_5VRegs3add                                      
+  0.64%  [pg_safeside.so] _RNvMs3_NtCs6sj8OIvzbop_17cranelift_codegen6egraphNtB5_10EgraphPass24remove_pure_and_optimize                 
+  0.61%  [postgres] pg_strtok                                                                                                     
+  0.49%  [pg_safeside.so] _RNvMNtNtCs87vsGhfd0Tb_9regalloc23ion7processINtNtB4_15data_structures3EnvINtNtNtCs6sj8OIvzbop_17cranelift_cod
+  0.48%  [pg_safeside.so] _RNvNtCs6sj8OIvzbop_17cranelift_codegen14alias_analysis8classify                                              
+  0.47%  [pg_safeside.so] _RNvMs1_NtCs6sj8OIvzbop_17cranelift_codegen6egraphNtB5_11OptimizeCtx17insert_pure_enode                       
+  0.45%  [pg_safeside.so] _RNvMs2_NtCs6sj8OIvzbop_17cranelift_codegen14alias_analysisNtB5_13AliasAnalysis3new                           
+  0.42%  [postgres] expression_tree_mutator_impl                                                                                  
+  0.41%  [pg_safeside.so] _RNvMNtNtCs87vsGhfd0Tb_9regalloc23ion7processINtNtB4_15data_structures3EnvINtNtNtCs6sj8OIvzbop_17cranelift_cod
+  0.40%  [postgres] lappend                                                                                                       
+--- perf big  (samples=23959) ---
+  89.2%  wasmtime: compile (cranelift, validate, emit)
+   7.7%  libc (malloc/free/memcpy/read/...)
+   0.8%  postgres: other
+   0.5%  rust alloc/memcpy
+   0.4%  kernel (syscalls, page faults, mmap, scheduler)
+   0.3%  pg_safeside.so: other
+   0.2%  postgres: memory contexts / caches
+top symbols:
+  6.28%  [pg_safeside.so] _RNvMNtCs87vsGhfd0Tb_9regalloc23ionINtNtB2_15data_structures3EnvINtNtNtCs6sj8OIvzbop_17cranelift_codegen8machi
+  5.25%  [pg_safeside.so] _RNvMs0_NtNtCs6sj8OIvzbop_17cranelift_codegen6egraph9elaborateNtB5_10Elaborator9elaborate                     
+  4.98%  [pg_safeside.so] _RNvMs1_NtCs6sj8OIvzbop_17cranelift_codegen6egraphNtB5_11OptimizeCtx17insert_pure_enode                       
+  3.14%  [pg_safeside.so] _RNvMNtCs87vsGhfd0Tb_9regalloc23ionINtNtB2_15data_structures3EnvINtNtNtCs6sj8OIvzbop_17cranelift_codegen8machi
+  2.90%  [pg_safeside.so] _RNvXs2_NtCs6sj8OIvzbop_17cranelift_codegen4optsNtB5_16InstDataEtorIterNtNtB5_14generated_code11ContextIter4ne
+  2.55%  [pg_safeside.so] _RNvMs3_NtCs6sj8OIvzbop_17cranelift_codegen6egraphNtB5_10EgraphPass24remove_pure_and_optimize                 
+  2.40%  [pg_safeside.so] _RNvMs6_NtNtCs6sj8OIvzbop_17cranelift_codegen2ir3dfgNtB5_13DataFlowGraph9value_def                            
+  1.90%  [pg_safeside.so] _RINvNtNtCs6sj8OIvzbop_17cranelift_codegen8machinst7compile7compileNtNtNtB6_3isa3x6410X64BackendEB6_          
+  1.80%  [pg_safeside.so] _RNvNtCs6sj8OIvzbop_17cranelift_codegen14alias_analysis8classify                                              
+  1.67%  [pg_safeside.so] _RINvXsu_Csi88NEMQgSIR_8smallvecINtB6_8SmallVecANtNtNtCs6sj8OIvzbop_17cranelift_codegen2ir5types4Typej10_EINtN
+  1.53%  [pg_safeside.so] _RINvNtNtCs6sj8OIvzbop_17cranelift_codegen4opts14generated_code20constructor_simplifyNtB4_11IsleContextINtCsi8
+  1.53%  [pg_safeside.so] _RNvMNtNtCs87vsGhfd0Tb_9regalloc23ion7processINtNtB4_15data_structures3EnvINtNtNtCs6sj8OIvzbop_17cranelift_cod
+  1.37%  [pg_safeside.so] _RNvNtNtCs6sj8OIvzbop_17cranelift_codegen8machinst5lower18compute_use_states                                  
+  1.31%  [pg_safeside.so] _RNvMs2_NtNtCs6sj8OIvzbop_17cranelift_codegen8machinst5vcodeINtB5_5VCodeNtNtNtNtNtNtB9_3isa3x645lower4isle14ge
+  1.03%  [pg_safeside.so] _RNvMsb_NtNtCs6sj8OIvzbop_17cranelift_codegen2ir3dfgNtB5_13DataFlowGraph17make_inst_results                   
+  1.02%  [pg_safeside.so] _RNvMs7_NtNtCs6sj8OIvzbop_17cranelift_codegen8machinst5vcodeINtB5_13VRegAllocatorNtNtNtNtNtNtB9_3isa3x645lower
+  1.02%  [pg_safeside.so] _RNvNtCs6sj8OIvzbop_17cranelift_codegen6egraph14inst_ctrl_type                                                
+  1.01%  [pg_safeside.so] _RNvNtCs6sj8OIvzbop_17cranelift_codegen20remove_constant_phis23do_remove_constant_phis                        
+  0.97%  [pg_safeside.so] _RNvMs2_NtCs6sj8OIvzbop_17cranelift_codegen14alias_analysisNtB5_13AliasAnalysis3new                           
+  0.89%  [pg_safeside.so] _RINvMNtNtCscqUkhkUQX3i_27wasmtime_internal_cranelift9translate15func_translatorNtB3_14FuncTranslator14transla
+  0.88%  [pg_safeside.so] _RINvMs0_NtCs6sj8OIvzbop_17cranelift_codegen15scoped_hash_mapINtB6_13ScopedHashMapNtNtNtB8_2ir8entities5ValueN
+  0.80%  [pg_safeside.so] _RNvMs6_NtNtCs6sj8OIvzbop_17cranelift_codegen2ir3dfgNtB5_13DataFlowGraph19resolve_all_aliases                 
+  0.78%  [pg_safeside.so] _RNvMsi_NtNtNtCs2RYbRDrSExn_10wasmparser7readers4core9operatorsNtB5_15OperatorsReader4read                    
+  0.76%  [pg_safeside.so] _RINvXs5_NtCs6sj8OIvzbop_17cranelift_codegen6egraphNtB6_10GVNContextINtNtB8_7ctxhash7CtxHashTNtNtNtB8_2ir5type
+  0.76%  [pg_safeside.so] _RNvMs8_NtNtCs87vsGhfd0Tb_9regalloc23ion15data_structuresNtB5_5VRegs3add                                      
+--- perf sql_q1_1000  (samples=23812) ---
+  26.5%  kernel (syscalls, page faults, mmap, scheduler)
+  17.3%  postgres: other
+  12.3%  wasmtime: compile (cranelift, validate, emit)
+  10.7%  postgres: parse (lex/gram/analyze)
+   9.7%  libc (malloc/free/memcpy/read/...)
+   8.3%  postgres: memory contexts / caches
+   4.4%  postgres: planner
+   3.3%  pg_safeside: sys_sql/JSON/bounds/glue
+   2.7%  postgres: executor/SPI/heap/index
+   1.4%  pg_safeside.so: other
+   1.3%  wasmtime: runtime/instantiate/store/call
+   0.9%  rust alloc/memcpy
+   0.4%  other: pg_stat_statements.so
+   0.3%  postgres: plancache / invalidation
+top symbols:
+  6.87%  [postgres] base_yyparse                                                                                                  
+  3.00%  [postgres] AllocSetAlloc                                                                                                 
+  2.69%  [[kernel.kallsyms]] syscall_enter_from_user_mode                                                                                  
+  1.85%  [postgres] core_yylex                                                                                                    
+  1.77%  [postgres] palloc0                                                                                                       
+  1.35%  [pg_safeside.so] _RNvNtCselYhWJLcEr3_11pg_safeside7syscall7run_sql                                                             
+  1.23%  [postgres] expression_tree_walker_impl                                                                                   
+  0.93%  [[kernel.kallsyms]] kmem_cache_alloc                                                                                              
+  0.88%  [pg_safeside.so] _RNvMNtCs87vsGhfd0Tb_9regalloc23ionINtNtB2_15data_structures3EnvINtNtNtCs6sj8OIvzbop_17cranelift_codegen8machi
+  0.80%  [[kernel.kallsyms]] _raw_spin_lock                                                                                                
+  0.73%  [[kernel.kallsyms]] __raw_callee_save___pv_queued_spin_unlock                                                                     
+  0.71%  [libc.so.6] malloc                                                                                                        
+  0.68%  [[kernel.kallsyms]] __do_sys_prlimit64                                                                                            
+  0.67%  [libc.so.6] 0x00000000000a99ad                                                                                            
+  0.66%  [postgres] AllocSetContextCreateInternal                                                                                 
+  0.60%  [postgres] AllocSetReset                                                                                                 
+  0.54%  [[kernel.kallsyms]] rcu_read_unlock_strict                                                                                        
+  0.52%  [[kernel.kallsyms]] strncpy_from_user                                                                                             
+  0.52%  [pg_safeside.so] _RNvMNtCs87vsGhfd0Tb_9regalloc23ionINtNtB2_15data_structures3EnvINtNtNtCs6sj8OIvzbop_17cranelift_codegen8machi
+  0.52%  [pg_safeside.so] _RNvMs0_NtNtCs6sj8OIvzbop_17cranelift_codegen6egraph9elaborateNtB5_10Elaborator9elaborate                     
+  0.51%  [[kernel.kallsyms]] copy_user_enhanced_fast_string                                                                                
+  0.50%  [libc.so.6] read                                                                                                          
+  0.50%  [postgres] standard_planner                                                                                              
+  0.50%  [postgres] subquery_planner                                                                                              
+  0.47%  [[kernel.kallsyms]] memcg_slab_free_hook                                                                                          
+--- perf sql_q100_100  (samples=23779) ---
+  24.0%  postgres: other
+  14.9%  libc (malloc/free/memcpy/read/...)
+  14.5%  wasmtime: compile (cranelift, validate, emit)
+  12.6%  pg_safeside: sys_sql/JSON/bounds/glue
+   8.4%  postgres: memory contexts / caches
+   8.2%  postgres: executor/SPI/heap/index
+   5.7%  postgres: parse (lex/gram/analyze)
+   5.0%  kernel (syscalls, page faults, mmap, scheduler)
+   2.8%  postgres: planner
+   1.2%  pg_safeside.so: other
+   1.0%  wasmtime: runtime/instantiate/store/call
+   0.9%  rust alloc/memcpy
+   0.3%  postgres: plancache / invalidation
+top symbols:
+  3.68%  [postgres] base_yyparse                                                                                                  
+  3.49%  [pg_safeside.so] _RNvMNtCselYhWJLcEr3_11pg_safeside7syscallNtB2_7JsonOut3put                                                   
+  2.82%  [pg_safeside.so] _RNvNtCselYhWJLcEr3_11pg_safeside7syscall7run_sql                                                             
+  2.70%  [postgres] AllocSetAlloc                                                                                                 
+  1.96%  [libc.so.6] __sigsetjmp                                                                                                   
+  1.85%  [pg_safeside.so] _RNvMNtCselYhWJLcEr3_11pg_safeside7syscallNtB2_7JsonOut12put_json_str                                         
+  1.75%  [libc.so.6] 0x000000000018b761                                                                                            
+  1.55%  [ld-linux-x86-64.so.2] __tls_get_addr                                                                                                
+  1.42%  [postgres] AllocSetReset                                                                                                 
+  1.27%  [libc.so.6] 0x0000000000188a00                                                                                            
+  1.22%  [postgres] core_yylex                                                                                                    
+  1.22%  [postgres] heap_form_tuple                                                                                               
+  1.17%  [postgres] AllocSetFree                                                                                                  
+  1.07%  [postgres] palloc0                                                                                                       
+  1.03%  [pg_safeside.so] _RNvMNtCs87vsGhfd0Tb_9regalloc23ionINtNtB2_15data_structures3EnvINtNtNtCs6sj8OIvzbop_17cranelift_codegen8machi
+  1.00%  [libc.so.6] 0x0000000000188a46                                                                                            
+  0.99%  [postgres] ResourceOwnerForget                                                                                           
+  0.82%  [pg_safeside.so] _RNvNtNtCsibd7IIt06XC_11pgrx_pg_sys10submodules12thread_check20assert_active_thread                           
+  0.73%  [pg_safeside.so] _RINvNtCsd95z4PQ1OFL_9cee_scape9asm_based19call_with_sigsetjmpNCINvNtNtCsibd7IIt06XC_11pgrx_pg_sys10submodules
+  0.73%  [postgres] expression_tree_walker_impl                                                                                   
+  0.71%  [postgres] getTypeOutputInfo                                                                                             
+  0.70%  [postgres] heap_fill_tuple                                                                                               
+  0.67%  [pg_safeside.so] _RNvMNtCs87vsGhfd0Tb_9regalloc23ionINtNtB2_15data_structures3EnvINtNtNtCs6sj8OIvzbop_17cranelift_codegen8machi
+  0.66%  [postgres] SPI_getvalue                                                                                                  
+  0.65%  [postgres] heap_compute_data_size_ext                                                                                    

@@ -1,0 +1,8 @@
+trivial/lookup	n=300	median_ms=0.459	p95_ms=0.566	p99_ms=0.602	mean_ms=0.472	min_ms=0.387	max_ms=0.789
+trivial/insert_blob	n=300	median_ms=0.470	p95_ms=0.575	p99_ms=0.715	mean_ms=0.480	min_ms=0.396	max_ms=1.467
+trivial/insert_process	n=300	median_ms=0.406	p95_ms=0.494	p99_ms=0.574	mean_ms=0.414	min_ms=0.338	max_ms=0.726
+trivial/insert_audit	n=300	median_ms=0.246	p95_ms=0.328	p99_ms=0.393	mean_ms=0.255	min_ms=0.204	max_ms=0.459
+trivial/roles_query	n=300	median_ms=0.380	p95_ms=0.457	p99_ms=0.530	mean_ms=0.389	min_ms=0.323	max_ms=0.872
+trivial/extowner_query	n=300	median_ms=0.138	p95_ms=0.200	p99_ms=0.245	mean_ms=0.147	min_ms=0.111	max_ms=0.393
+trivial/wasm_run_FIRST_after_prewarm	n=300	median_ms=3.353	p95_ms=3.671	p99_ms=4.217	mean_ms=3.349	min_ms=2.976	max_ms=4.658
+trivial/wasm_run_2nd	n=300	median_ms=1.222	p95_ms=1.424	p99_ms=1.537	mean_ms=1.233	min_ms=1.041	max_ms=1.672
