@@ -1267,13 +1267,18 @@ fn known_gap_size_and_stats_functions() {
     assert_eq!(echo_scalar("SELECT count(*) AS c FROM shared.docs").as_deref(), Some("2"));
 }
 
+/// A14: with the default `max_sql_memory_mb` (256) a single expression that needs far more than
+/// that fails with 53200 (out of memory) instead of growing until the OOM killer acts. Was
+/// `known_gap_pg_side_memory_unbounded`. Allocations below the cap still work.
 #[pg_test]
-fn known_gap_pg_side_memory_unbounded() {
-    // Only guest linear memory, work_mem and temp files are capped. A single SQL expression can
-    // still allocate large amounts of backend memory (here 100 MB); there is no per-guest cap.
+fn rt_pg_side_memory_default_cap() {
     setup();
     guest_role("tenant_a");
     assert_eq!(echo_scalar("SELECT length(repeat('x', 100000000)) AS n").as_deref(), Some("100000000"));
+    let o = run_sql("SELECT length(repeat('x', 600000000)) AS n");
+    let bad: Vec<String> = expect_fail("repeat 600 MB under the default cap", &o, &["53200"]).into_iter().collect();
+    assert_alive();
+    assert_none(bad);
 }
 
 // =============================================================================================
@@ -1637,6 +1642,33 @@ GRANT INSERT ON safeside_h4.t_def, safeside_h4.r_t TO PUBLIC;
     assert_none(bad);
 }
 
+/// A11 residual: a plpgsql wrapper that the *caller* ran earlier in the same transaction keeps its
+/// simple-expression ExprState for the whole transaction, so the guest would reuse it without the
+/// function being re-initialised (no `OAT_FUNCTION_EXECUTE`, no analyze walk). `Sandbox::enter`
+/// calls `ResetPlanCache()` to force a re-plan inside the sandbox; this test fails without it.
+#[pg_test]
+fn rt_h4_caller_warmed_plpgsql_state_is_rechecked() {
+    setup();
+    exec("CREATE SCHEMA safeside_h4w");
+    exec("GRANT USAGE ON SCHEMA safeside_h4w TO PUBLIC");
+    exec(
+        r#"CREATE FUNCTION safeside_h4w.sc(k text, v text) RETURNS text LANGUAGE plpgsql
+           SET search_path = pg_catalog AS $f$ BEGIN RETURN set_config(k, v, false); END $f$"#,
+    );
+    set_local("app.h4w", "orig");
+    guest_role("tenant_a");
+    for _ in 0..3 {
+        exec("SELECT safeside_h4w.sc('app.h4w', 'orig')");
+    }
+    let o = run_sql("SELECT safeside_h4w.sc('app.h4w', 'pwned')");
+    let mut bad: Vec<String> = expect_fail("warmed plpgsql set_config wrapper", &o, DENIED).into_iter().collect();
+    let now = q_str("SELECT current_setting('app.h4w')");
+    if now != "orig" {
+        bad.push(format!("caller's app.h4w changed to {now:?}"));
+    }
+    assert_none(bad);
+}
+
 /// H5: a REPLICATION guest role (physical slots outlive a failed run) and INHERIT FALSE members
 /// of superuser / pg_* roles (they can still SET ROLE to them) must be refused (A15).
 #[pg_test]
@@ -1705,8 +1737,10 @@ fn rt_h7_pg_side_memory_capped() {
         ("repeat 300 MB", "SELECT length(repeat('x', 300000000)) AS n"),
         (
             "array_agg of 20M rows",
-            // SRF in the select list (no tuplestore, so the temp file limit does not interfere)
-            "SELECT count(*) AS n FROM (SELECT array_agg(g) AS a FROM (SELECT generate_series(1, 20000000) AS g) q) s",
+            // SRF in the select list (no tuplestore, so the temp file limit does not interfere).
+            // The aggregate must be used by the outer query: an unused subquery output is dropped
+            // by the planner, and then nothing is allocated (the original form of this test).
+            "SELECT array_length(array_agg(g), 1) AS n FROM (SELECT generate_series(1, 20000000) AS g) q",
         ),
     ] {
         let o = run_sql(sql);

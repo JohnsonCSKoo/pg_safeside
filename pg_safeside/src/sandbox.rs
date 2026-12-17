@@ -112,6 +112,13 @@ impl Sandbox {
             return Err(format!("guest role \"{role}\" changed while the run was being set up"));
         }
 
+        // Invalidate every cached plan so that anything the caller warmed earlier in this
+        // transaction (plpgsql keeps the ExprState of a "simple expression" for the whole
+        // transaction) is re-planned and re-initialised inside the sandbox, where the analyze
+        // walk and the OAT_FUNCTION_EXECUTE hook see its functions. Costs the caller a re-plan
+        // of its cached statements after each run.
+        unsafe { pg_sys::ResetPlanCache() };
+
         let nest = unsafe { pg_sys::NewGUCNestLevel() };
         force_guc("work_mem", &format!("{}kB", cfg.work_mem_kb));
         force_guc("hash_mem_multiplier", "1");

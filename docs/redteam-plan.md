@@ -58,7 +58,7 @@ Policy (ARCHITECTURE.md section 8): a failing red-team test is a confirmed hole 
 | B05 | plan-cache / role confusion: same SQL alternating tenants and callers | sql_echo | each run sees only its guest role's rows | rt_plan_cache_role_confusion |
 | gap-cat | catalog names, schemas and roles visible | sql_echo | by design | known_gap_catalog_visible |
 | gap-size | reltuples/pg_total_relation_size reveal cross-tenant size | sql_echo | by design | known_gap_size_and_stats_functions |
-| gap-mem | PG-side allocation (100MB repeat()) not capped | sql_echo | by design | known_gap_pg_side_memory_unbounded |
+| gap-mem | PG-side allocation (100MB repeat()) not capped | sql_echo | fixed (A14) | rt_pg_side_memory_default_cap |
 
 ## Correctness (`correctness.rs`)
 

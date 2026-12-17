@@ -154,7 +154,7 @@ Deviations from the spec above. None weakens a security property; the security-r
 - **Roles.** `safeside_guest` is granted to `safeside_user`, so non-superuser callers hold the privileges of the default guest role (A1 caller check).
 - **Engine config.** wasmtime built with `runtime`, `cranelift`, `std` only (no WASI, no threads, no component model, no cache). `memory_reservation`, `memory_guard_size` and `memory_reservation_for_growth` are 0, `signals_based_traps(false)`. `wasm_threads(false)` is not called because the `threads` crate feature is off (so the proposal is not compiled in). Compile time of a hostile module is not covered by fuel/epoch (bounded only by `max_module_bytes`).
 - **Unknown SQLSTATEs.** pgrx's `PgSqlErrorCode` only knows the standard codes; a guest SQL error with another code is re-raised as XX000 with `[SQLSTATE xxxxx]` in the message.
-- **Per-statement result memory.** A single huge column value is detoasted before the `max_result_bytes` check runs; Postgres-side memory use per statement is not capped beyond `work_mem` (see `known_gap_pg_side_memory_unbounded`).
+- **Per-statement result memory.** A single huge column value is detoasted before the `max_result_bytes` check runs; Postgres-side memory use per statement is not capped beyond `work_mem` (capped during SPI by A14; see `rt_pg_side_memory_default_cap`).
 - **Test wiring.** `#[pg_schema]` is not allowed on a file module in pgrx 0.20, so `src/lib.rs` declares `mod tests;` and a `finalize` `extension_sql!` block moves the generated `#[pg_test]` wrappers into the schema `tests` (created by the pgrx test framework) under `cfg(feature = "pg_test")`.
 
 ## Revision 1 (after security review 1, docs/review-security-1.md)
