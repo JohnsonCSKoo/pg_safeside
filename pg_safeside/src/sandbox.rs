@@ -1,4 +1,4 @@
-//! Role validation (A1) and sandbox enter/leave (A2).
+//! Role validation (A1, A15) and sandbox enter/leave (A2, A10).
 
 use crate::engine;
 use crate::gate::IN_GUEST;
@@ -25,19 +25,41 @@ pub fn force_guc(name: &str, value: &str) {
     }
 }
 
-/// A1: validate the configured guest role and return its oid.
+/// Run host work (catalog reads, the audit inserts) under its own GUC nest level with
+/// `search_path = pg_catalog`, and roll every GUC change back afterwards (A10). Host SPI must
+/// not run under GUC values chosen by the caller or by the guest.
+pub fn host_scope<R>(f: impl FnOnce() -> R) -> R {
+    debug_assert!(!IN_GUEST.load(Ordering::SeqCst), "host SPI while the guest is active");
+    // H10: after a caught guest SQL error the run must end in ERROR; no host SPI may follow.
+    debug_assert!(
+        !crate::syscall::PG_ERROR_CAUGHT.load(Ordering::SeqCst),
+        "host SPI after a caught guest SQL error"
+    );
+    let nest = unsafe { pg_sys::NewGUCNestLevel() };
+    force_guc("search_path", "pg_catalog");
+    let r = f();
+    unsafe { pg_sys::AtEOXact_GUC(false, nest) };
+    r
+}
+
+/// A1/A15: validate the configured guest role and return its oid.
+///
+/// The guest role must not be, and must not be a member of (by `is_member_of_role`, i.e. even
+/// through INHERIT FALSE / SET-only grants, which can still `SET ROLE`), any role that is
+/// superuser, BYPASSRLS, REPLICATION or named `pg_*`.
 pub fn validate_role(name: &str) -> Result<pg_sys::Oid, String> {
     let cname = CString::new(name).map_err(|_| "guest role name contains NUL".to_string())?;
     let oid = unsafe { pg_sys::get_role_oid(cname.as_ptr(), true) };
     if oid == pg_sys::InvalidOid {
         return Err(format!("guest role \"{name}\" does not exist"));
     }
-    // search_path is pinned to pg_catalog by the caller; names are qualified anyway.
+    // Must run inside `host_scope` (search_path = pg_catalog); names are qualified anyway.
     let (bad, owns_db): (bool, bool) = Spi::connect(|c| {
         let q = "SELECT \
             EXISTS (SELECT 1 FROM pg_catalog.pg_roles r \
-                    WHERE (r.rolsuper OR r.rolbypassrls OR pg_catalog.left(r.rolname, 3) OPERATOR(pg_catalog.=) 'pg_') \
-                      AND pg_catalog.pg_has_role($1, r.oid, 'USAGE')), \
+                    WHERE (r.rolsuper OR r.rolbypassrls OR r.rolreplication \
+                           OR pg_catalog.left(r.rolname, 3) OPERATOR(pg_catalog.=) 'pg_') \
+                      AND pg_catalog.pg_has_role($1, r.oid, 'MEMBER')), \
             EXISTS (SELECT 1 FROM pg_catalog.pg_database d \
                     WHERE d.oid OPERATOR(pg_catalog.=) (SELECT oid FROM pg_catalog.pg_database \
                                                         WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database()) \
@@ -52,7 +74,7 @@ pub fn validate_role(name: &str) -> Result<pg_sys::Oid, String> {
     .map_err(|e| format!("role validation failed: {e}"))?;
     if bad {
         return Err(format!(
-            "guest role \"{name}\" is or inherits a superuser, BYPASSRLS or pg_* role"
+            "guest role \"{name}\" is or is a member of a superuser, BYPASSRLS, REPLICATION or pg_* role"
         ));
     }
     if owns_db {
@@ -82,14 +104,27 @@ pub struct SandboxCfg {
 }
 
 impl Sandbox {
-    /// Enter: nest GUC level, force GUCs, switch user with SRO, arm timers, flag IN_GUEST.
-    pub fn enter(owner: pg_sys::Oid, cfg: &SandboxCfg) -> Sandbox {
+    /// Enter: re-validate the role (A15, closes the window between the first validation and
+    /// use), nest GUC level, force GUCs, switch user with SRO, arm timers, flag IN_GUEST.
+    pub fn enter(role: &str, owner: pg_sys::Oid, cfg: &SandboxCfg) -> Result<Sandbox, String> {
+        let again = host_scope(|| validate_role(role))?;
+        if again != owner {
+            return Err(format!("guest role \"{role}\" changed while the run was being set up"));
+        }
+
         let nest = unsafe { pg_sys::NewGUCNestLevel() };
         force_guc("work_mem", &format!("{}kB", cfg.work_mem_kb));
+        force_guc("hash_mem_multiplier", "1");
+        // maintenance_work_mem has a 1MB floor
+        force_guc("maintenance_work_mem", &format!("{}kB", cfg.work_mem_kb.max(1024)));
+        force_guc("logical_decoding_work_mem", &format!("{}kB", cfg.work_mem_kb.max(64)));
         force_guc("temp_file_limit", &format!("{}kB", cfg.temp_file_limit_kb));
         force_guc("search_path", "\"$user\"");
         force_guc("statement_timeout", "0");
         force_guc("row_security", "on");
+        // A caller running with session_replication_role = replica would otherwise let the
+        // guest's writes skip triggers and foreign keys.
+        force_guc("session_replication_role", "origin");
 
         let mut uid = pg_sys::InvalidOid;
         let mut sec: i32 = 0;
@@ -103,27 +138,27 @@ impl Sandbox {
         }
         engine::arm_timeouts(cfg.max_runtime_ms);
         IN_GUEST.store(true, Ordering::SeqCst);
-        Sandbox { saved_uid: uid, saved_sec: sec, nest, active: true }
+        Ok(Sandbox { saved_uid: uid, saved_sec: sec, nest, active: true })
     }
 
     fn drop_privileges_state(&mut self) {
         if self.active {
             IN_GUEST.store(false, Ordering::SeqCst);
             engine::disarm_timeouts();
+            crate::memlimit::restore();
             unsafe { pg_sys::SetUserIdAndSecContext(self.saved_uid, self.saved_sec) };
             self.active = false;
         }
     }
 
-    /// Success path: exact restore of user id, security context and GUCs.
-    pub fn leave_ok(mut self) {
+    /// Leave on every path that returns to `wasm_run` (success or failure): restore the user id
+    /// and security context, then discard every GUC change made during the run, including the
+    /// ones made indirectly (the `pg_settings` rule, function SET clauses): `AtEOXact_GUC(false,
+    /// ..)` rolls back instead of merging into the outer level (A10, H1). Must happen before any
+    /// host SPI.
+    pub fn leave(mut self) {
         self.drop_privileges_state();
-        unsafe { pg_sys::AtEOXact_GUC(true, self.nest) };
-    }
-
-    /// Failure path: no GUC work (transaction abort restores those), no SQL.
-    pub fn leave_failed(mut self) {
-        self.drop_privileges_state();
+        unsafe { pg_sys::AtEOXact_GUC(false, self.nest) };
     }
 }
 
