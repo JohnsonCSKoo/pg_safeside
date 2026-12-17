@@ -62,7 +62,7 @@ fn sys_sql_inner(caller: &mut Caller<'_, HostState>, ptr: u32, len: u32) -> Resu
 
     // 1. bounds, size, UTF-8, NUL
     if len > cfg.max_sql_bytes {
-        return Err(fatal(Fault::Limit("max_sql_bytes".into())));
+        return Err(fatal(Fault::Trap("sys_sql: statement exceeds max_sql_bytes".into())));
     }
     let mem = get_memory(caller)?;
     let sql: CString = {
@@ -164,13 +164,19 @@ unsafe fn exec(sql: &CStr, cfg: &RunCfg, want_json: bool) -> Result<SqlOut, Faul
     if rc < 0 {
         return Err(Fault::Trap(format!("SPI_execute failed ({rc})")));
     }
-    let processed = pg_sys::SPI_processed;
+    let mut processed = pg_sys::SPI_processed;
     if processed > cfg.max_rows as u64 {
-        return Err(Fault::Limit("max_rows".into()));
+        // A plain SELECT is truncated to max_rows. A DML ... RETURNING stopped early would be a
+        // silent partial write, so that is fatal instead.
+        if rc == pg_sys::SPI_OK_SELECT as i32 {
+            processed = cfg.max_rows as u64;
+        } else {
+            return Err(Fault::Limit("max_rows".into()));
+        }
     }
 
     let out = if want_json {
-        SqlOut::Json(build_json(cfg)?)
+        SqlOut::Json(build_json(cfg, processed as usize)?)
     } else {
         SqlOut::Processed(processed)
     };
@@ -187,7 +193,7 @@ fn push_json_str(buf: &mut Vec<u8>, s: &str) {
     let _ = serde_json::to_writer(&mut *buf, s);
 }
 
-unsafe fn build_json(cfg: &RunCfg) -> Result<Vec<u8>, Fault> {
+unsafe fn build_json(cfg: &RunCfg, nrows: usize) -> Result<Vec<u8>, Fault> {
     let limit = cfg.max_result_bytes;
     let too_big = || Fault::Limit("max_result_bytes".into());
     let mut buf: Vec<u8> = Vec::with_capacity(256);
@@ -205,7 +211,7 @@ unsafe fn build_json(cfg: &RunCfg) -> Result<Vec<u8>, Fault> {
                 CStr::from_ptr(p).to_string_lossy().into_owned()
             });
         }
-        for r in 0..(*tt).numvals as usize {
+        for r in 0..nrows.min((*tt).numvals as usize) {
             if r > 0 {
                 buf.push(b',');
             }
