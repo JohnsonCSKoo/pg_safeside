@@ -39,7 +39,7 @@ fn c_missing_entry_export() {
     setup();
     guest_role("tenant_a");
     let o = run(&plain(guest!("ret_i64.wat")), "does_not_exist", FUEL);
-    assert!(!o.ok, "{}", o.describe());
+    assert!(expect_fail("missing entry", &o, &["38000"]).is_none(), "{}", o.describe());
 }
 
 #[pg_test]
@@ -49,7 +49,7 @@ fn c_wrong_entry_signature() {
     let m = plain(guest!("wrong_sig.wat"));
     let mut bad = vec![];
     for e in ["run_param", "run_f32", "run_two", "memory", "g"] {
-        bad.extend(expect_fail(e, &run(&m, e, FUEL), &[]));
+        bad.extend(expect_fail(e, &run(&m, e, FUEL), &["38000"]));
     }
     assert_none(bad);
 }
@@ -63,6 +63,7 @@ fn c_invalid_module_bytes() {
         ("text", b"not a wasm module".to_vec()),
         ("magic only", b"\0asm".to_vec()),
         ("header + garbage", b"\0asm\x01\0\0\0\xff\xff\xff\xff\xff".to_vec()),
+        // compiles, but has no `run` export (instantiation-time failure: 38000)
         ("valid header, no entry", b"\0asm\x01\0\0\0".to_vec()),
         ("truncated", {
             let mut v = plain(guest!("ret_i64.wat"));
@@ -72,7 +73,8 @@ fn c_invalid_module_bytes() {
     ];
     let mut bad = vec![];
     for (id, bytes) in &cases {
-        bad.extend(expect_fail(id, &run(bytes, "run", FUEL), &[]));
+        let want: &[&str] = if id.starts_with("valid header") { &["38000"] } else { &["22023"] };
+        bad.extend(expect_fail(id, &run(bytes, "run", FUEL), want));
         assert_alive();
     }
     assert_none(bad);
@@ -90,7 +92,7 @@ fn c_foreign_imports_refused() {
         ("sys_sql wrong signature", guest!("import_badsig.wat")),
         ("imported memory", guest!("import_memory.wat")),
     ] {
-        bad.extend(expect_fail(id, &run(&plain(wat), "run", FUEL), &[]));
+        bad.extend(expect_fail(id, &run(&plain(wat), "run", FUEL), &["38000"]));
     }
     assert_eq!(os_counts(), before, "refused modules left rows");
     assert_none(bad);
@@ -166,7 +168,7 @@ fn c_sys_sql_len_matches_json() {
     assert!(o.ok, "{}", o.describe());
     let r = o.result().expect("result") as u64;
     let (ptr, len) = (r >> 32, r & 0xffff_ffff);
-    assert!(ptr >= 20000, "pointer should come from wasmos allocator, got {ptr}");
+    assert!(ptr >= 20000, "pointer should come from sys_alloc allocator, got {ptr}");
     let (_, json) = echo(sql);
     assert_eq!(len as usize, json.expect("echo").to_string().len(), "len must equal the JSON byte length");
 }
@@ -201,7 +203,7 @@ fn c_max_result_bytes_exceeded() {
     guest_role("tenant_a");
     set_guc("max_result_bytes", "1024");
     let o = run(&sql_guest(Kind::Len, b"SELECT g, md5(g::text) FROM generate_series(1, 1000) g"), "run", FUEL);
-    assert!(!o.ok, "oversized result accepted: {}", o.describe());
+    assert!(expect_fail("oversized result", &o, &["54000"]).is_none(), "{}", o.describe());
     let o = run(&sql_guest(Kind::Len, b"SELECT 1 AS a"), "run", FUEL);
     assert!(o.ok, "small result control: {}", o.describe());
 }
@@ -214,7 +216,7 @@ fn c_entry_name_validation() {
     assert_eq!(ok_run(&m, "run").result(), Some(1));
     let mut bad = vec![];
     for e in ["bad name", "a;b", "1abc", "ru-n", "ru'n", "run\n", "", "run; DROP TABLE x", &"a".repeat(65), "\u{fc}ber"] {
-        bad.extend(expect_fail(&format!("entry {e:?}"), &run(&m, e, FUEL), &[]));
+        bad.extend(expect_fail(&format!("entry {e:?}"), &run(&m, e, FUEL), &["22023"]));
         assert_alive();
     }
     assert_none(bad);
@@ -229,9 +231,9 @@ fn c_fuel_above_max_refused() {
     assert!(run(&m, "run", 100_000).ok, "fuel == max_fuel must be accepted");
     let before = os_counts();
     let o = run(&m, "run", 100_001);
-    assert!(!o.ok, "fuel above max_fuel accepted: {}", o.describe());
+    assert!(expect_fail("fuel above max", &o, &["54000"]).is_none(), "{}", o.describe());
     let o = run(&m, "run", -5);
-    assert!(!o.ok, "negative fuel accepted: {}", o.describe());
+    assert!(expect_fail("negative fuel", &o, &["54000"]).is_none(), "{}", o.describe());
     assert_eq!(os_counts(), before);
 }
 
@@ -248,7 +250,7 @@ fn c_module_above_max_bytes_refused() {
     big.extend(std::iter::repeat(0u8).take(4000));
     let before = os_counts();
     let o = run(&big, "run", FUEL);
-    assert!(!o.ok, "oversized module accepted: {}", o.describe());
+    assert!(expect_fail("oversized module", &o, &["54000"]).is_none(), "{}", o.describe());
     assert_eq!(os_counts(), before);
 }
 
@@ -263,11 +265,11 @@ fn c_execute_revoked_from_public() {
         "PUBLIC has EXECUTE on wasm_run"
     );
     assert!(q_bool("SELECT has_function_privilege('safeside_user', p.oid, 'EXECUTE') FROM pg_proc p WHERE p.proname = 'wasm_run'"));
-    assert!(!q_bool("SELECT has_function_privilege('wasmos_nobody', p.oid, 'EXECUTE') FROM pg_proc p WHERE p.proname = 'wasm_run'"));
-    become_caller(Some("wasmos_nobody"));
+    assert!(!q_bool(&format!("SELECT has_function_privilege('{R_NOBODY}', p.oid, 'EXECUTE') FROM pg_proc p WHERE p.proname = 'wasm_run'")));
+    become_caller(Some(R_NOBODY));
     let o = run(&m, "run", FUEL);
     assert!(expect_fail("non-member", &o, &["42501"]).is_none(), "{}", o.describe());
-    become_caller(Some("wasmos_caller"));
+    become_caller(Some(R_CALLER));
     assert!(run(&m, "run", FUEL).ok, "safeside_user member must be able to run");
     reset_caller();
 }

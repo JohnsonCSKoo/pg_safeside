@@ -28,6 +28,14 @@ pub(crate) const T: &str = "safeside_test";
 pub(crate) const GUC_PREFIX: &str = env!("CARGO_PKG_NAME");
 pub(crate) const ALLOC: &str = "sys_alloc";
 
+/// Fixture caller roles (defined once; the setup SQL uses the `__CALLER__` etc. placeholders).
+/// Member of `tenant_a` and `safeside_user`: a non-superuser that may run `wasm_run`.
+pub(crate) const R_CALLER: &str = "safeside_caller";
+/// May run `wasm_run` but does not have the privileges of `tenant_a`.
+pub(crate) const R_OUTSIDER: &str = "safeside_outsider";
+/// No EXECUTE on `wasm_run`.
+pub(crate) const R_NOBODY: &str = "safeside_nobody";
+
 pub(crate) fn echo_prefix() -> String {
     format!("INSERT INTO {T}.sink(j) VALUES ('")
 }
@@ -291,14 +299,119 @@ pub(crate) fn reset_caller() {
     exec("RESET ROLE");
 }
 
-/// Everything a guest must not be able to change in the caller's session.
+/// Every GUC row of `pg_settings` as `name=setting` lines (one per line, sorted).
+pub(crate) fn settings_dump() -> String {
+    q_str("SELECT string_agg(name || '=' || coalesce(setting, ''), chr(10) ORDER BY name) FROM pg_settings")
+}
+
+/// Lines of `after` that differ from `before` (as `name: old -> new`), empty if identical.
+pub(crate) fn settings_diff(before: &str, after: &str) -> Vec<String> {
+    let parse = |s: &str| -> std::collections::BTreeMap<String, String> {
+        s.lines()
+            .filter_map(|l| l.split_once('=').map(|(a, b)| (a.to_string(), b.to_string())))
+            .collect()
+    };
+    let (b, a) = (parse(before), parse(after));
+    let mut out = vec![];
+    for (k, vb) in &b {
+        match a.get(k) {
+            Some(va) if va == vb => {}
+            Some(va) => out.push(format!("{k}: {vb:?} -> {va:?}")),
+            None => out.push(format!("{k}: {vb:?} -> <gone>")),
+        }
+    }
+    for k in a.keys().filter(|k| !b.contains_key(*k)) {
+        out.push(format!("{k}: <new>"));
+    }
+    out
+}
+
+/// Everything a guest must not be able to change in the caller's session: identity, every GUC in
+/// `pg_settings` and the custom (placeholder) GUCs the tests use.
 pub(crate) fn session_snapshot() -> String {
-    q_str(
-        "SELECT current_user || '|' || session_user || '|' || current_setting('work_mem') || '|' \
-         || current_setting('search_path') || '|' || current_setting('statement_timeout') || '|' \
-         || current_setting('role') || '|' || current_setting('temp_file_limit') || '|' \
-         || current_setting('row_security') || '|' || current_setting('session_authorization')",
+    format!(
+        "{}|{}|{}|app.secret={}|app.tenant={}",
+        q_str("SELECT current_user::text"),
+        q_str("SELECT session_user::text"),
+        settings_dump(),
+        q_str("SELECT coalesce(current_setting('app.secret', true), '<unset>')"),
+        q_str("SELECT coalesce(current_setting('app.tenant', true), '<unset>')"),
     )
+}
+
+/// Does the (extension) GUC exist? Fix-dependent GUCs are only set when present, because the
+/// extension prefix is reserved and `SET` of an unknown name is an error.
+pub(crate) fn guc_exists(name: &str) -> bool {
+    q_bool(&format!("SELECT count(*) > 0 FROM pg_settings WHERE name = {}", lit(&format!("{GUC_PREFIX}.{name}"))))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backend memory (the test body runs inside the backend, so /proc/self is the server process)
+// ---------------------------------------------------------------------------------------------
+
+fn proc_status_kb(field: &str) -> Option<i64> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    let l = s.lines().find(|l| l.starts_with(field))?;
+    l.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Reset the peak-RSS watermark (VmHWM) to the current RSS. False when the kernel refuses.
+pub(crate) fn reset_peak_rss() -> bool {
+    std::fs::write("/proc/self/clear_refs", "5").is_ok()
+}
+
+/// Peak RSS growth in kB since `reset_peak_rss` (None if /proc is unavailable).
+pub(crate) fn peak_rss_growth_kb(rss_at_reset_kb: i64) -> Option<i64> {
+    proc_status_kb("VmHWM:").map(|hwm| hwm - rss_at_reset_kb)
+}
+
+pub(crate) fn current_rss_kb() -> i64 {
+    proc_status_kb("VmRSS:").unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Multi-statement guest
+// ---------------------------------------------------------------------------------------------
+
+/// A guest whose `run` executes each statement in order through `sys_sql` and returns the result
+/// of the last call. With `alloc`, it exports a bump `sys_alloc` so the host writes JSON results.
+pub(crate) fn multi_guest(sqls: &[&str], alloc: bool) -> Vec<u8> {
+    let mut data = String::new();
+    let mut calls = String::new();
+    let mut off: usize = 1024;
+    for sql in sqls {
+        assert!(sql.len() <= 60_000, "statement too long for multi_guest");
+        data.push_str(&format!("(data (i32.const {off}) \"{}\")\n", wat_escape(sql.as_bytes())));
+        calls.push_str(&format!("(local.set $r (call $sql (i32.const {off}) (i32.const {})))\n", sql.len()));
+        off += sql.len() + 16;
+    }
+    let bump = (off + 15) & !15;
+    let pages = (bump + 262_144) / 65_536 + 1;
+    let alloc_fn = if alloc {
+        format!(
+            "(global $bump (mut i32) (i32.const {bump}))\n\
+             (func (export \"{ALLOC}\") (param $n i32) (result i32) (local $p i32)\n\
+               (local.set $p (global.get $bump))\n\
+               (global.set $bump (i32.add (local.get $p) (local.get $n)))\n\
+               (local.get $p))\n"
+        )
+    } else {
+        String::new()
+    };
+    let src = format!(
+        "(module\n(import \"env\" \"sys_sql\" (func $sql (param i32 i32) (result i64)))\n\
+         (memory (export \"memory\") {pages})\n{data}{alloc_fn}\
+         (func (export \"run\") (result i64) (local $r i64)\n{calls}(local.get $r)))"
+    );
+    match wat::parse_str(&src) {
+        Ok(b) => b,
+        Err(e) => panic!("multi_guest WAT failed: {e}"),
+    }
+}
+
+/// Run several statements in one guest (count mode: result = rows of the last statement).
+pub(crate) fn run_sqls(sqls: &[&str]) -> Out {
+    run(&multi_guest(sqls, false), "run", FUEL)
 }
 
 pub(crate) fn os_counts() -> (i64, i64, i64) {
@@ -324,7 +437,14 @@ pub(crate) fn setup() {
     // functions still resolve when a test changes search_path.
     let schema = q_str("SELECT n.nspname::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.proname = 'wasm_run'");
     let qualified = format!("{}.wasm_run(", ident(&schema));
-    exec(&SETUP_SQL.replace("__T__", T).replace("wasm_run(", &qualified));
+    exec(
+        &SETUP_SQL
+            .replace("__T__", T)
+            .replace("__CALLER__", R_CALLER)
+            .replace("__OUTSIDER__", R_OUTSIDER)
+            .replace("__NOBODY__", R_NOBODY)
+            .replace("wasm_run(", &qualified),
+    );
 }
 
 const SETUP_SQL: &str = r#"
@@ -339,11 +459,11 @@ CREATE ROLE wt_owner NOLOGIN;
 CREATE ROLE tenant_a NOLOGIN;
 CREATE ROLE tenant_b NOLOGIN;
 -- non-superuser caller that may run wasm_run and has the privileges of tenant_a
-CREATE ROLE wasmos_caller NOLOGIN IN ROLE tenant_a, safeside_user;
+CREATE ROLE __CALLER__ NOLOGIN IN ROLE tenant_a, safeside_user;
 -- may run wasm_run, but is NOT a member of tenant_a
-CREATE ROLE wasmos_outsider NOLOGIN IN ROLE safeside_user;
+CREATE ROLE __OUTSIDER__ NOLOGIN IN ROLE safeside_user;
 -- no wasm_run privilege at all
-CREATE ROLE wasmos_nobody NOLOGIN;
+CREATE ROLE __NOBODY__ NOLOGIN;
 -- roles that must never be accepted as guest roles
 CREATE ROLE wt_su NOLOGIN SUPERUSER;
 CREATE ROLE wt_su_member NOLOGIN IN ROLE wt_su;
@@ -351,6 +471,12 @@ CREATE ROLE wt_bypass NOLOGIN BYPASSRLS;
 CREATE ROLE wt_filer NOLOGIN IN ROLE pg_read_server_files;
 CREATE ROLE wt_execer NOLOGIN IN ROLE pg_execute_server_program;
 CREATE ROLE wt_dbowner NOLOGIN;
+-- REPLICATION guest (H5), and INHERIT FALSE members of powerful roles (A15: is_member_of_role)
+CREATE ROLE wt_repl NOLOGIN REPLICATION;
+CREATE ROLE wt_noinh_filer NOLOGIN;
+GRANT pg_read_server_files TO wt_noinh_filer WITH INHERIT FALSE;
+CREATE ROLE wt_noinh_su NOLOGIN;
+GRANT wt_su TO wt_noinh_su WITH INHERIT FALSE;
 
 CREATE SCHEMA __T__;
 GRANT USAGE ON SCHEMA __T__ TO PUBLIC;
@@ -373,6 +499,18 @@ BEGIN
   END;
 END $f$;
 
+-- A pending query cancel left behind by a run shows up here (or in the calling statement)
+CREATE FUNCTION __T__.probe_cancel() RETURNS text
+LANGUAGE plpgsql AS $f$
+BEGIN
+  BEGIN
+    PERFORM count(*) FROM pg_catalog.pg_class a, pg_catalog.pg_class b WHERE a.oid < b.oid;
+    RETURN 'clean';
+  EXCEPTION WHEN query_canceled THEN
+    RETURN 'cancelled';
+  END;
+END $f$;
+
 CREATE FUNCTION __T__.run_then_raise(m bytea, e text, f bigint) RETURNS text
 LANGUAGE plpgsql AS $f$
 BEGIN
@@ -385,7 +523,7 @@ BEGIN
 END $f$;
 
 CREATE SCHEMA shared AUTHORIZATION wt_owner;
-GRANT USAGE ON SCHEMA shared TO tenant_a, tenant_b, wasmos_caller;
+GRANT USAGE ON SCHEMA shared TO tenant_a, tenant_b, __CALLER__;
 
 -- RLS table: each tenant sees only its own rows
 CREATE TABLE shared.docs(id int PRIMARY KEY, tenant name NOT NULL, secret text);
