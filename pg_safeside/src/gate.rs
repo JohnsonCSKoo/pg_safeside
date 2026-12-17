@@ -114,6 +114,22 @@ const EXACT: &[&str] = &[
     "pg_stat_file",
     "loread",
     "lowrite",
+    // The caller's session objects and statement text: prepared statements, open cursors, LISTEN
+    // channels and the top-level query (H16, same class as H8).
+    "pg_prepared_statement",
+    "pg_cursor",
+    "pg_listening_channels",
+    "current_query",
+    // Fetch from any open portal by name with the plan checked as the caller: reads rows of the
+    // caller's cursors the guest has no privilege on (H17).
+    "cursor_to_xml",
+    "cursor_to_xmlschema",
+    // The backend PRNG state is not transactional: a guest seed makes the caller's later
+    // random() predictable (H18).
+    "setseed",
+    // Whether the caller's transaction has written anything yet (H18).
+    "pg_current_xact_id_if_assigned",
+    "txid_current_if_assigned",
 ];
 
 /// `pg_catalog` function name prefixes.
@@ -136,6 +152,8 @@ const PREFIX: &[&str] = &[
     "pg_copy_physical_replication_slot",
     "pg_copy_logical_replication_slot",
     "pg_get_replication_slots",
+    // Counters of what the caller did earlier in this transaction, on any table (H18).
+    "pg_stat_get_xact_",
 ];
 
 /// Names matched in any schema: functions of extensions that are installed outside

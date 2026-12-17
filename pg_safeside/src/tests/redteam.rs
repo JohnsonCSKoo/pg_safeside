@@ -1832,3 +1832,114 @@ fn rt_h13_memory_cap_survives_exception_block() {
     }
     assert_none(bad);
 }
+
+/// H16: the caller's prepared statements, open cursors, LISTEN channels and top-level query text
+/// are session state like its GUCs (H8). Their text can hold secrets, so the guest must not read them.
+#[pg_test]
+fn rt_h16_guest_cannot_read_caller_session_objects() {
+    setup();
+    guest_role("tenant_a");
+    exec("PREPARE h16_stmt AS SELECT 'hunter2-prepared'");
+    exec("DECLARE h16_cur CURSOR WITH HOLD FOR SELECT 'hunter2-cursor'");
+    exec("LISTEN hunter2_channel");
+    let mut bad = vec![];
+    for caller in CALLERS {
+        become_caller(caller);
+        for sql in [
+            format!("INSERT INTO {T}.sink SELECT statement FROM pg_prepared_statements"),
+            format!("INSERT INTO {T}.sink SELECT statement FROM pg_cursors"),
+            format!("INSERT INTO {T}.sink SELECT pg_listening_channels()"),
+            format!("INSERT INTO {T}.sink SELECT current_query()"),
+        ] {
+            exec(&format!("DELETE FROM {T}.sink"));
+            let o = run_sql(&sql);
+            bad.extend(expect_fail(&format!("[{caller:?}] {sql}"), &o, DENIED));
+            let leaked = q_str(&format!("SELECT coalesce(string_agg(j, ','), '') FROM {T}.sink"));
+            if leaked.contains("hunter2") {
+                bad.push(format!("[{caller:?}] {sql} leaked: {leaked:?}"));
+            }
+        }
+        reset_caller();
+    }
+    exec("CLOSE h16_cur");
+    exec("DEALLOCATE h16_stmt");
+    exec("UNLISTEN *");
+    assert_none(bad);
+}
+
+/// Every non-immutable `pg_catalog` function that PUBLIC may execute must be either denylisted or
+/// listed in `builtin_reviewed.txt`. A Postgres upgrade that adds a function fails this test until
+/// someone decides which side it belongs on (H1, H8 and H16 were all builtins nobody had reviewed).
+#[pg_test]
+fn rt_builtin_surface_reviewed() {
+    let reviewed: std::collections::HashSet<&str> =
+        include_str!("builtin_reviewed.txt").lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let names = q_str(
+        "SELECT coalesce(string_agg(DISTINCT proname, ','), '') FROM pg_proc p \
+         WHERE pronamespace = 'pg_catalog'::regnamespace AND provolatile <> 'i' \
+           AND has_function_privilege('public', p.oid, 'EXECUTE') AND prokind IN ('f','a','w') \
+           AND prorettype <> 'internal'::regtype \
+           AND NOT EXISTS (SELECT 1 FROM unnest(proargtypes) t WHERE t = 'internal'::regtype)",
+    );
+    let unreviewed: Vec<&str> = names
+        .split(',')
+        .filter(|n| !n.is_empty() && !crate::gate::denied_name(n, true) && !reviewed.contains(n))
+        .collect();
+    assert!(unreviewed.is_empty(), "builtins neither denylisted nor reviewed: {unreviewed:?}");
+    let denied_but_listed: Vec<&&str> = reviewed.iter().filter(|n| crate::gate::denied_name(n, true)).collect();
+    assert!(denied_but_listed.is_empty(), "builtin_reviewed.txt lists denylisted names: {denied_but_listed:?}");
+}
+
+/// H17: `cursor_to_xml` fetches from an open portal by name; the portal's plan was checked with the
+/// caller's privileges, so the guest would read rows of a table it cannot SELECT.
+#[pg_test]
+fn rt_h17_guest_cannot_read_caller_cursor_rows() {
+    setup();
+    guest_role("tenant_a");
+    exec("CREATE TABLE safeside_h17_secret(s text)");
+    exec("INSERT INTO safeside_h17_secret VALUES ('hunter2-row')");
+    exec("REVOKE ALL ON safeside_h17_secret FROM PUBLIC");
+    exec("DECLARE h17_cur CURSOR WITH HOLD FOR SELECT s FROM safeside_h17_secret");
+    let mut bad = vec![];
+    for caller in CALLERS {
+        become_caller(caller);
+        for sql in [
+            format!("INSERT INTO {T}.sink SELECT cursor_to_xml('h17_cur', 10, false, false, '')::text"),
+            format!("INSERT INTO {T}.sink SELECT cursor_to_xmlschema('h17_cur', false, false, '')::text"),
+        ] {
+            exec(&format!("DELETE FROM {T}.sink"));
+            let o = run_sql(&sql);
+            bad.extend(expect_fail(&format!("[{caller:?}] {sql}"), &o, DENIED));
+            let leaked = q_str(&format!("SELECT coalesce(string_agg(j, ','), '') FROM {T}.sink"));
+            if leaked.contains("hunter2") {
+                bad.push(format!("[{caller:?}] {sql} leaked: {leaked:?}"));
+            }
+        }
+        reset_caller();
+    }
+    exec("CLOSE h17_cur");
+    assert_none(bad);
+}
+
+/// H18: backend state that ignores rollback or reveals the caller's earlier work in this
+/// transaction: the PRNG seed, per-transaction table counters and whether an xid is assigned.
+#[pg_test]
+fn rt_h18_prng_and_xact_state() {
+    setup();
+    guest_role("tenant_a");
+    let mut bad = vec![];
+    for caller in CALLERS {
+        become_caller(caller);
+        for sql in [
+            format!("INSERT INTO {T}.sink SELECT setseed(0.42)::text"),
+            format!("INSERT INTO {T}.sink SELECT pg_stat_get_xact_tuples_inserted('{T}.sink'::regclass)::text"),
+            format!("INSERT INTO {T}.sink SELECT pg_current_xact_id_if_assigned()::text"),
+            format!("INSERT INTO {T}.sink SELECT txid_current_if_assigned()::text"),
+        ] {
+            let o = run_sql(&sql);
+            bad.extend(expect_fail(&format!("[{caller:?}] {sql}"), &o, DENIED));
+        }
+        reset_caller();
+    }
+    assert_none(bad);
+}

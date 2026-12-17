@@ -58,6 +58,12 @@ One flaky failure seen once on an intermediate full run: `rt_memory_grow_loop_tr
 
 Benchmarks, before and after (docs/bench.md, same cluster and harness; "before" is a re-run of the old code in the same session): warm trivial call 1.198 -> 0.406 ms, 100 KB module 49.7 -> 0.665 ms (75x), first call of a fresh connection 4.18 -> 3.09 ms (trivial), host SPI executor time -24% / -29%, `sys_sql` per-statement cost and loop speed unchanged. No security check was changed. Risks are listed in ARCHITECTURE.md "Optimization (revision 2)".
 
+### Run 5 (2026-12-17, critical re-check of the denylist): 101 / 101 pass
+
+Three of the holes so far (H1, H8, H16) were PUBLIC builtins nobody had reviewed, so the denylist was checked against the whole surface: every non-immutable `pg_catalog` function PUBLIC may execute (564 names). A probe found H16; review 3 (opus, independent, exploits run on the bench cluster) found H17 and H18 in the allowed list and cleared the rest (internal privilege checks, nested-SQL functions, XML entities, `pg_export_snapshot`, rules). New test **`rt_builtin_surface_reviewed`** fails whenever a non-immutable PUBLIC builtin is neither denylisted nor listed in `pg_safeside/src/tests/builtin_reviewed.txt` (546 names), so a Postgres upgrade cannot add an unreviewed function silently. The H17 and H18 tests were confirmed to fail with their denylist entries removed. Still allowed by decision: minor exposure of the caller's text-search config, client address, trigger depth and subtransaction count (close to the accepted side channels).
+
+D10: keep a denylist plus the reviewed-surface test rather than switch to a builtin allowlist. Enforcement is the same either way; the test gives the allowlist's main property (no unreviewed builtin goes through) without rewriting the hooks. Revisit if another hole of this class appears outside `pg_catalog` functions (operators, casts, type I/O are covered only because they resolve to functions the hook sees).
+
 ## Confirmed security holes
 
 Found by security review 1 (opus, independent read of the code, exploits run against PG 17.12). Status column is updated as fixes land; nothing here is hidden or removed.
@@ -79,13 +85,16 @@ Found by security review 1 (opus, independent read of the code, exploits run aga
 | H13 | Medium | (Review 2) The A14 `RLIMIT_AS` cap was lifted by the subtransaction callback whenever guest SQL entered a plpgsql `EXCEPTION` block, so any function with an exception block (SECURITY INVOKER is enough) defeated H7: 900 MB allocated under a 64 MB cap. | Exploit run (reviewer) + `rt_h13_memory_cap_survives_exception_block` failing before the fix | fixed: the callback restores only on abort of the subtransaction the limit was lowered in, or an enclosing one |
 | H14 | Low (latent) | (Review 2) Parallel workers would run guest SQL without `IN_GUEST`, the denylist hooks or `RLIMIT_AS`. Unreachable today only because SPI with `read_only=false` never plans parallel. | Plausible (0 workers observed) | fixed: `max_parallel_workers_per_gather` and `max_parallel_maintenance_workers` forced to 0. No test: the guest cannot observe its worker count (EXPLAIN, SHOW and `current_setting` are denied). |
 | H15 | Low | (Review 2) Result marshalling runs outside the A14 cap, bounded only by the A13 raw-size budget. Latent: const-folded immutable functions injected by rewrite would bypass both denylist layers (no denylisted function is immutable today). | Code reading | open (hardening) |
+| H16 | Low-Med | (Phase 1 re-check) Guest read the caller's session objects through allowed builtins: prepared statement text (`pg_prepared_statements`), open cursor text (`pg_cursors`), LISTEN channels and `current_query()`. Same class as H8. | Probe test failing before the fix | fixed: denied (`rt_h16_guest_cannot_read_caller_session_objects`) |
+| H17 | **High** | (Review 3) `cursor_to_xml` / `cursor_to_xmlschema` fetch from any open portal by name; the portal's plan was checked as the caller, so the guest read rows of a table revoked from it, and advanced the caller's cursor. A deployer plpgsql function that FETCHes a refcursor given as text would reopen this. | Exploit run (reviewer) + `rt_h17_guest_cannot_read_caller_cursor_rows` failing before the fix | fixed: denied |
+| H18 | Low-Med | (Review 3) `setseed` changes the backend PRNG, which ignores rollback, so the caller's later `random()` is predictable; `pg_stat_get_xact_*` and `*_xact_id_if_assigned` show what the caller did earlier in the transaction. Residual: the guest's own `random()` calls still advance the caller's PRNG. | Exploit run (reviewer) + `rt_h18_prng_and_xact_state` failing before the fix | fixed: denied |
 
 ## Verdict at end of phase 1 (2026-12-17)
 
 - **The core claim held on the second attempt, not the first.**
   - The v0 build passed 71 of 73 of its own tests while containing a critical escape: H1, guest to superuser through the `pg_settings` rule and a GUC change that persisted into the caller's session.
   - Our own red-team suite did not catch it. An independent review did.
-  - After revision 1 and the fix found by review 2 (H13), no red-team test escapes, and two independent reviews found no open escape route. Final verification: 97 / 97, run twice.
+  - After revision 1 and the fix found by review 2 (H13), no red-team test escapes. A later re-check of the builtin surface (run 5) still found a High read of the caller's cursor rows (H17) and two smaller leaks (H16, H18), now fixed: the claim of "no known escape" after run 4 was premature. Final verification: 101 / 101.
 - **What "the syscall table is GRANT + RLS" needed in practice.** The role switch alone was not enough. It took all of these:
   - restricted security context instead of `SET ROLE`;
   - a single-statement DML gate;
