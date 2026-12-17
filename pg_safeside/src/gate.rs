@@ -1,20 +1,53 @@
-//! Statement gate (A5) and function denylist (A6).
+//! Statement gate (A5) and function denylist (A6, A11).
+//!
+//! The denylist is enforced in three places:
+//! * at parse-analysis time (`post_parse_analyze_hook`), as an early and clearer error for
+//!   the statements the guest submits;
+//! * at execution-initialisation time (`object_access_hook`, `OAT_FUNCTION_EXECUTE`), for every
+//!   function the executor is about to evaluate, wherever the call came from (views, rules,
+//!   column defaults, inlined SQL functions, cached plans, nested SPI), builtin functions
+//!   included;
+//! * at call time (`needs_fmgr_hook` / `fmgr_hook`, A11), for non-builtin functions. `fmgr_info`
+//!   never consults these hooks for builtins, which is why the object-access hook exists.
+//!
+//! The last two are the security boundary; the first is only a clearer early error.
 
 use crate::engine::Fault;
 use pgrx::pg_sys;
 use pgrx::prelude::*;
 use std::ffi::{c_void, CStr};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 /// True while guest code is running (also the nested-call guard).
 pub static IN_GUEST: AtomicBool = AtomicBool::new(false);
 
-static mut PREV_HOOK: pg_sys::post_parse_analyze_hook_type = None;
+/// True when the library was loaded through `shared_preload_libraries` (set in `_PG_init`).
+/// `needs_fmgr_hook` is only consulted when an `FmgrInfo` is built, so a library loaded lazily
+/// into a backend that already holds cached `FmgrInfo`s (cached plans, plpgsql) would miss them.
+pub static PRELOADED: AtomicBool = AtomicBool::new(false);
 
-/// Install the denylist hook (chained). Called once from `_PG_init`.
+static mut PREV_HOOK: pg_sys::post_parse_analyze_hook_type = None;
+static mut PREV_NEEDS_FMGR: pg_sys::needs_fmgr_hook_type = None;
+static mut PREV_FMGR: pg_sys::fmgr_hook_type = None;
+static mut PREV_OBJECT_ACCESS: pg_sys::object_access_hook_type = None;
+
+/// Install the hooks (chained). Called once from `_PG_init`.
 pub unsafe fn install_hook() {
     PREV_HOOK = pg_sys::post_parse_analyze_hook;
     pg_sys::post_parse_analyze_hook = Some(analyze_hook);
+    PREV_NEEDS_FMGR = pg_sys::needs_fmgr_hook;
+    pg_sys::needs_fmgr_hook = Some(needs_fmgr_hook);
+    PREV_FMGR = pg_sys::fmgr_hook;
+    pg_sys::fmgr_hook = Some(fmgr_hook);
+    PREV_OBJECT_ACCESS = pg_sys::object_access_hook;
+    pg_sys::object_access_hook = Some(object_access);
+    // pg_proc changed: re-resolve the denylist OIDs at the next wasm_run (outside the guest).
+    pg_sys::CacheRegisterSyscacheCallback(
+        pg_sys::SysCacheIdentifier::PROCOID as i32,
+        Some(proc_inval),
+        pg_sys::Datum::from(0usize),
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -63,8 +96,13 @@ pub unsafe fn parse_gate(sql: &CStr) -> Result<(), Fault> {
 // Function denylist
 // ---------------------------------------------------------------------------
 
+/// Exact `pg_catalog` function names.
 const EXACT: &[&str] = &[
     "set_config",
+    // Reads the caller's session GUCs, including custom ones such as `app.jwt_secret` (H8).
+    "current_setting",
+    // Source of the `pg_settings` view; its UPDATE rule reaches `set_config` (H1).
+    "pg_show_all_settings",
     "pg_notify",
     "pg_terminate_backend",
     "pg_cancel_backend",
@@ -74,11 +112,11 @@ const EXACT: &[&str] = &[
     "pg_switch_wal",
     "pg_create_restore_point",
     "pg_stat_file",
-    "pg_stat_statements_reset",
     "loread",
     "lowrite",
-    "wasm_run",
 ];
+
+/// `pg_catalog` function name prefixes.
 const PREFIX: &[&str] = &[
     "pg_advisory",
     "pg_try_advisory",
@@ -88,18 +126,182 @@ const PREFIX: &[&str] = &[
     "pg_ls_",
     "pg_sleep",
     "pg_stat_reset",
+    // replication slots and origins survive a failed run (H5, H6)
+    "pg_logical_slot_",
+    "pg_replication_origin",
+    "pg_replication_slot",
+    "pg_create_physical_replication_slot",
+    "pg_create_logical_replication_slot",
+    "pg_drop_replication_slot",
+    "pg_copy_physical_replication_slot",
+    "pg_copy_logical_replication_slot",
+    "pg_get_replication_slots",
 ];
 
-fn denied_name(name: &str, in_catalog: bool) -> bool {
-    // dblink lives in an extension schema; match it anywhere.
-    if name.starts_with("dblink") {
+/// Names matched in any schema: functions of extensions that are installed outside
+/// `pg_catalog` (`dblink*` and `pg_stat_statements_reset` when they exist) and this
+/// extension's own entry point.
+fn denied_anywhere(name: &str) -> bool {
+    name.starts_with("dblink") || name == "pg_stat_statements_reset" || name == "wasm_run"
+}
+
+pub(crate) fn denied_name(name: &str, in_catalog: bool) -> bool {
+    if denied_anywhere(name) {
         return true;
     }
-    if !in_catalog && name != "wasm_run" {
-        return false;
-    }
-    EXACT.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p))
+    in_catalog && (EXACT.contains(&name) || PREFIX.iter().any(|p| name.starts_with(p)))
 }
+
+// ---------------------------------------------------------------------------
+// Execution-time enforcement (A11)
+// ---------------------------------------------------------------------------
+
+/// Sorted OIDs of denylisted functions in this backend. Resolved by `refresh_denylist`
+/// (outside the guest); read by the fmgr hooks.
+static DENY_OIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Set when pg_proc may have changed (syscache callback) and at startup.
+static DENY_DIRTY: AtomicBool = AtomicBool::new(true);
+
+unsafe extern "C-unwind" fn proc_inval(_arg: pg_sys::Datum, _cacheid: i32, _hashvalue: u32) {
+    // Only an atomic store: this runs inside invalidation processing.
+    DENY_DIRTY.store(true, Ordering::SeqCst);
+}
+
+fn is_denied_oid(oid: pg_sys::Oid) -> bool {
+    let guard = match DENY_OIDS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        // Cannot happen on the single backend thread; fail closed.
+        Err(std::sync::TryLockError::WouldBlock) => return true,
+    };
+    guard.binary_search(&oid.to_u32()).is_ok()
+}
+
+/// Resolve the denylisted function OIDs, once per backend and again after pg_proc changes.
+/// Must run outside the guest, as the caller, with a pinned `search_path` (all names are
+/// qualified anyway). Names that do not exist are skipped.
+pub fn refresh_denylist() {
+    if !DENY_DIRTY.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    // The flag is cleared before the scan: an invalidation that arrives during the scan sets it
+    // again and forces another refresh at the next call.
+    let found: Result<Vec<u32>, spi::Error> = Spi::connect(|c| {
+        let t = c.select(
+            "SELECT p.oid, p.proname::pg_catalog.text, p.pronamespace \
+             FROM pg_catalog.pg_proc p \
+             WHERE p.pronamespace OPERATOR(pg_catalog.=) 'pg_catalog'::pg_catalog.regnamespace \
+                OR p.proname OPERATOR(pg_catalog.~~) 'dblink%' \
+                OR p.proname OPERATOR(pg_catalog.=) 'pg_stat_statements_reset' \
+                OR p.proname OPERATOR(pg_catalog.=) 'wasm_run'",
+            None,
+            &[],
+        )?;
+        let mut v: Vec<u32> = Vec::new();
+        for row in t {
+            let oid = row.get::<pg_sys::Oid>(1)?;
+            let name = row.get::<String>(2)?;
+            let ns = row.get::<pg_sys::Oid>(3)?;
+            if let (Some(oid), Some(name), Some(ns)) = (oid, name, ns) {
+                if denied_name(&name, ns == pg_sys::Oid::from(pg_sys::PG_CATALOG_NAMESPACE)) {
+                    v.push(oid.to_u32());
+                }
+            }
+        }
+        Ok::<_, spi::Error>(v)
+    });
+    match found {
+        Ok(mut v) => {
+            v.sort_unstable();
+            v.dedup();
+            let mut g = DENY_OIDS.lock().unwrap_or_else(|p| p.into_inner());
+            *g = v;
+        }
+        Err(e) => {
+            DENY_DIRTY.store(true, Ordering::SeqCst);
+            ereport!(
+                ERROR,
+                PgSqlErrorCode::ERRCODE_INTERNAL_ERROR,
+                format!("{}: could not resolve the function denylist: {e}", crate::EXT_NAME)
+            );
+        }
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn needs_fmgr_hook(fn_oid: pg_sys::Oid) -> bool {
+    if is_denied_oid(fn_oid) {
+        return true;
+    }
+    match PREV_NEEDS_FMGR {
+        Some(prev) => prev(fn_oid),
+        None => false,
+    }
+}
+
+#[pg_guard]
+unsafe extern "C-unwind" fn fmgr_hook(
+    event: pg_sys::FmgrHookEventType::Type,
+    flinfo: *mut pg_sys::FmgrInfo,
+    arg: *mut pg_sys::Datum,
+) {
+    if event == pg_sys::FmgrHookEventType::FHET_START
+        && IN_GUEST.load(Ordering::SeqCst)
+        && !flinfo.is_null()
+        && is_denied_oid((*flinfo).fn_oid)
+    {
+        deny_function((*flinfo).fn_oid);
+    }
+    if let Some(prev) = PREV_FMGR {
+        prev(event, flinfo, arg);
+    }
+}
+
+/// Raise 42501 for a denylisted function.
+unsafe fn deny_function(oid: pg_sys::Oid) -> ! {
+    let p = pg_sys::get_func_name(oid);
+    let name = if p.is_null() {
+        format!("oid {}", oid.to_u32())
+    } else {
+        CStr::from_ptr(p).to_string_lossy().into_owned()
+    };
+    ereport!(
+        ERROR,
+        PgSqlErrorCode::ERRCODE_INSUFFICIENT_PRIVILEGE,
+        format!("{}: denied: function {name} is not permitted", crate::EXT_NAME)
+    );
+}
+
+/// `OAT_FUNCTION_EXECUTE`: the executor reports every function it is about to evaluate
+/// (`ExecInitFunc`, aggregates, set-returning functions, window functions, ...), for builtin
+/// functions too.
+///
+/// This is needed on top of `fmgr_hook` because `fmgr_info()` takes a fast path for builtin
+/// functions (everything in `fmgr_builtins[]`, which includes `set_config`, `current_setting`,
+/// `pg_advisory_lock`, `pg_notify` and the replication-slot functions) *before* it consults
+/// `needs_fmgr_hook`, so the fmgr hook never sees them. See "Implementation notes (revision 1)".
+#[pg_guard]
+unsafe extern "C-unwind" fn object_access(
+    access: pg_sys::ObjectAccessType::Type,
+    class_id: pg_sys::Oid,
+    object_id: pg_sys::Oid,
+    sub_id: i32,
+    arg: *mut c_void,
+) {
+    if access == pg_sys::ObjectAccessType::OAT_FUNCTION_EXECUTE
+        && IN_GUEST.load(Ordering::SeqCst)
+        && is_denied_oid(object_id)
+    {
+        deny_function(object_id);
+    }
+    if let Some(prev) = PREV_OBJECT_ACCESS {
+        prev(access, class_id, object_id, sub_id, arg);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Analyze-time walk (early, clearer error; not a security boundary)
+// ---------------------------------------------------------------------------
 
 struct WalkCtx {
     hit: Option<String>,
