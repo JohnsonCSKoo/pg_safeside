@@ -1793,3 +1793,42 @@ fn rt_h9_stale_cancel_after_deadline() {
     assert_eq!(q_str(&format!("SELECT {T}.probe_cancel()")), "clean", "stale query cancel left pending after a failed run");
     assert_alive();
 }
+
+/// H13 (review 2): the A14 memory cap must survive a plpgsql EXCEPTION block entered by the
+/// guest statement. Before the fix, the START_SUB event of the block's subtransaction restored
+/// RLIMIT_AS mid-statement and a 500 MB allocation succeeded under a 64 MB cap.
+#[pg_test]
+fn rt_h13_memory_cap_survives_exception_block() {
+    setup();
+    exec("CREATE SCHEMA safeside_h13");
+    exec("GRANT USAGE ON SCHEMA safeside_h13 TO PUBLIC");
+    exec(
+        r#"CREATE FUNCTION safeside_h13.big(n int) RETURNS bigint LANGUAGE plpgsql
+           SET search_path = pg_catalog AS $f$
+           BEGIN
+             BEGIN
+               RETURN length(repeat('x', n));
+             EXCEPTION WHEN division_by_zero THEN
+               RETURN -1;
+             END;
+           END $f$"#,
+    );
+    exec("GRANT EXECUTE ON FUNCTION safeside_h13.big(int) TO PUBLIC");
+    guest_role("tenant_a");
+    set_guc("max_runtime_ms", "60000");
+    set_guc("max_sql_memory_mb", "64");
+    let mut bad = vec![];
+    for caller in CALLERS {
+        become_caller(caller);
+        let o = run_sql("SELECT safeside_h13.big(500000000) AS n");
+        bad.extend(expect_fail(&format!("[{caller:?}] 500 MB inside EXCEPTION block"), &o, &["53200"]));
+        assert_alive();
+        // A small allocation through the same path must still work: the cap is not a blanket denial.
+        let o = run_sql("SELECT safeside_h13.big(1000) AS n");
+        if !o.ok {
+            bad.push(format!("[{caller:?}] 1 KB inside EXCEPTION block failed: {}", o.describe()));
+        }
+        reset_caller();
+    }
+    assert_none(bad);
+}

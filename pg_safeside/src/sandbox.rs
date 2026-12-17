@@ -132,6 +132,11 @@ impl Sandbox {
         // A caller running with session_replication_role = replica would otherwise let the
         // guest's writes skip triggers and foreign keys.
         force_guc("session_replication_role", "origin");
+        // Parallel workers are separate processes: IN_GUEST, the denylist hooks and RLIMIT_AS do not
+        // follow the guest into them (review 2, finding 2). Today SPI with read_only=false never
+        // plans parallel, but do not rely on that.
+        force_guc("max_parallel_workers_per_gather", "0");
+        force_guc("max_parallel_maintenance_workers", "0");
 
         let mut uid = pg_sys::InvalidOid;
         let mut sec: i32 = 0;

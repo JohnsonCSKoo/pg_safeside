@@ -33,6 +33,11 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static OLD_CUR: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_os = "linux")]
 static OLD_MAX: AtomicU64 = AtomicU64::new(0);
+/// Subtransaction that was current when the limit was lowered. Only the abort of this
+/// subtransaction (or an enclosing one) may restore the limit: subtransactions opened *inside*
+/// the guest statement (plpgsql EXCEPTION blocks) must not lift it (review 2, H13).
+static LOWERED_AT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 #[cfg(not(target_os = "linux"))]
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(not(target_os = "linux"))]
@@ -85,6 +90,7 @@ pub fn lower(extra_bytes: u64) -> Result<Guard, String> {
     }
     OLD_CUR.store(old.rlim_cur as u64, Ordering::SeqCst);
     OLD_MAX.store(old.rlim_max as u64, Ordering::SeqCst);
+    LOWERED_AT.store(unsafe { pgrx::pg_sys::GetCurrentSubTransactionId() }, Ordering::SeqCst);
     ACTIVE.store(true, Ordering::SeqCst);
     let new = libc::rlimit { rlim_cur: want as libc::rlim_t, rlim_max: old.rlim_max };
     if unsafe { libc::setrlimit(libc::RLIMIT_AS, &new) } != 0 {
@@ -113,6 +119,11 @@ pub fn restore() {
             unsafe { libc::setrlimit(libc::RLIMIT_AS, &old) };
         }
     }
+}
+
+/// Subtransaction id recorded by `lower`.
+pub fn lowered_at() -> u32 {
+    LOWERED_AT.load(Ordering::SeqCst)
 }
 
 /// True while the limit is lowered (for assertions).

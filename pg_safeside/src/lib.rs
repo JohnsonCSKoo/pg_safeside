@@ -196,12 +196,18 @@ unsafe extern "C-unwind" fn xact_callback(_event: pg_sys::XactEvent::Type, _arg:
 }
 
 unsafe extern "C-unwind" fn subxact_callback(
-    _event: pg_sys::SubXactEvent::Type,
-    _my: pg_sys::SubTransactionId,
+    event: pg_sys::SubXactEvent::Type,
+    my: pg_sys::SubTransactionId,
     _parent: pg_sys::SubTransactionId,
     _arg: *mut std::ffi::c_void,
 ) {
-    memlimit::restore();
+    // Subtransactions are numbered in increasing order within a transaction. Starting or ending
+    // a subtransaction opened inside the guest statement (a plpgsql EXCEPTION block) must not
+    // lift the limit; only aborting the subtransaction the limit was lowered in, or an
+    // enclosing one, means the guest statement is gone (review 2, H13).
+    if event == pg_sys::SubXactEvent::SUBXACT_EVENT_ABORT_SUB && my <= memlimit::lowered_at() {
+        memlimit::restore();
+    }
 }
 
 #[pg_guard]
