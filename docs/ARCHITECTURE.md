@@ -1,0 +1,139 @@
+# pg_wasmos architecture (v0: `wasm_run`)
+
+This is the binding spec for the first deliverable. Decisions are numbered (A*) and mirrored in STATUS.md.
+Inputs: docs/research-pgwasm.md, docs/research-isolation-gaps.md, docs/build.md.
+
+## 1. Threat model
+
+- **Attacker:** the author of the wasm module, and the tenant who calls `wasm_run`.
+- **Assets:** other tenants' rows, the server's files and programs, the caller's privileges (often a superuser), the integrity of the audit log, and server availability.
+- **The claim to test:** guest authority equals the GRANTs and RLS of one low-privilege role, and nothing more.
+- **Out of scope for v0:** Spectre-class CPU side channels, bugs in Wasmtime/Cranelift itself, and a superuser who is hostile on purpose.
+
+## 2. SQL surface
+
+```
+wasm_run(module bytea, entry text, fuel bigint) RETURNS jsonb
+  -> {"pid":..,"result":<i64|null>,"fuel_used":..,"sql_calls":..,"elapsed_ms":..}
+```
+- `EXECUTE` is revoked from PUBLIC and granted to role `wasmos_user`.
+- `os.blob(hash bytea PK = sha256(bytes), bytes bytea, size int, created_at)`: content-addressed, insert is `ON CONFLICT DO NOTHING`.
+- `os.process(pid bigserial PK, owner_role name, module_hash bytea FK os.blob, fuel_budget bigint, entry text, invoker name, created_at)`.
+- `os.audit(id bigserial, pid, owner_role, invoker, module_hash, entry, fuel_budget, fuel_used, sql_calls, status text, detail text, started_at, finished_at)`.
+- The schema `os` and its tables are owned by the extension owner. They have no PUBLIC grants, and guests can never see them.
+
+## 3. Run sequence (all in the caller's transaction)
+
+1. Reject a nested call. A per-backend `IN_GUEST` flag is set while a guest runs, and if it is set `wasm_run` raises an ERROR.
+2. Resolve `owner_role` from the GUC `pg_wasmos.guest_role` (SUSET, default `wasmos_guest`). This is the "fixed low-privilege role". Validate it:
+   - **A1:** refuse to run unless all of the following hold:
+     - it exists;
+     - it is not superuser and not BYPASSRLS;
+     - it does not have the privileges of any role that is superuser, BYPASSRLS, or named `pg_*`;
+     - it does not own the current database;
+     - the caller has the privileges of `owner_role` (`has_privs_of_role(caller, owner_role)`) or the caller is a superuser.
+
+     The last condition prevents privilege *gain* by running code as a stronger role.
+3. Cap the inputs:
+   - `fuel <= pg_wasmos.max_fuel`;
+   - `length(module) <= pg_wasmos.max_module_bytes`;
+   - `entry` matches `^[A-Za-z_][A-Za-z0-9_]{0,63}$`.
+4. Host writes (blob, process row) run as the **extension owner**, via `SetUserIdAndSecContext(extowner, SECURITY_LOCAL_USERID_CHANGE)`, and the previous user id is then restored.
+5. Compile the module. Instantiate it with an empty `Linker` that has exactly one import, `env.sys_sql`; any other import fails instantiation. A fresh `Store` is created per run.
+6. Enter the sandbox:
+   - `NewGUCNestLevel()`.
+   - Force these GUCs with `set_config_option(..., PGC_SUSET, PGC_S_SESSION, GUC_ACTION_SAVE)`:
+     - `work_mem = pg_wasmos.guest_work_mem` (4MB);
+     - `temp_file_limit = pg_wasmos.guest_temp_file_limit` (64MB);
+     - `search_path = '"$user"'`;
+     - `statement_timeout = 0` (our own deadline replaces it);
+     - `row_security = on`.
+   - Then `SetUserIdAndSecContext(owner_role, SECURITY_LOCAL_USERID_CHANGE | SECURITY_RESTRICTED_OPERATION)`.
+   - **A2:** we use SRO rather than `SET LOCAL ROLE`. `RESET ROLE` and `set_config('role')` undo a SET LOCAL ROLE, and a superuser caller then escapes. SRO makes `check_role` and `check_session_authorization` fail, and blocks temp tables, PREPARE, LISTEN and WITH HOLD cursors.
+7. Call the exported function `entry`. Accepted signatures are `() -> ()`, `() -> i32` and `() -> i64`.
+8. Leave the sandbox on success:
+   - restore the user id and security context;
+   - `AtEOXact_GUC(true, nest)`;
+   - disarm the timers;
+   - write the audit row with `status='ok'` (as extowner);
+   - return the jsonb.
+9. On any failure (trap, fuel, deadline, memory, a denied statement, an SQL error), raise an ERROR, so the caller's transaction aborts.
+   - **A3:** guest effects, the process row and the audit row all roll back together. "The audit follows commit or rollback": a failed run leaves nothing behind except a `LOG` line in the server log (pid, role, hash, status).
+   - Transaction abort itself restores the user id, the GUCs and SPI state.
+
+## 4. `sys_sql(ptr: i32, len: i32) -> i64`, the only syscall
+
+1. **Bounds:** `ptr`, `len` and `ptr+len` are checked as u32 against the guest memory size with no overflow, and `len <= pg_wasmos.max_sql_bytes` (64KB). The SQL must be valid UTF-8 with no NUL. A violation traps (the run fails). **A4:** every violation is fatal; there are no error codes to probe.
+2. **Statement gate (A5):** `pg_parse_query`. The input must be exactly one RawStmt, and its node must be `SelectStmt` (with no `intoClause`), `InsertStmt`, `UpdateStmt`, `DeleteStmt` or `MergeStmt`.
+   - This rejects SET, RESET, COPY, DO, CALL, transaction control, EXPLAIN, LOCK, LISTEN, NOTIFY, PREPARE, DDL and `SELECT INTO`.
+   - Data-modifying CTEs are allowed.
+3. **Function denylist (A6, defence in depth):** while `IN_GUEST` is set, a `post_parse_analyze_hook` walks every Query, including sublinks, CTEs and RTE subqueries/functions, and rejects calls to `pg_catalog` functions on a denylist:
+   - `set_config`;
+   - `pg_advisory*` and `pg_try_advisory*`;
+   - `lo_*`, `loread`, `lowrite`;
+   - `pg_read_file*`, `pg_read_binary_file*`, `pg_ls_*`, `pg_stat_file`;
+   - `pg_sleep*`, `pg_notify`;
+   - `pg_terminate_backend`, `pg_cancel_backend`, `pg_reload_conf`, `pg_rotate_logfile`;
+   - `pg_logical_emit_message`, `pg_switch_wal`, `pg_create_restore_point`;
+   - `dblink*`;
+   - `pg_stat_reset*`.
+
+   The primary control is still GRANT/RLS. The denylist only exists because some of these functions are PUBLIC-executable by default.
+4. **Execute** via SPI, non-read-only, with `tcount = pg_wasmos.max_rows` (10000), inside `PgTryBuilder`/`catch_unwind`. A Postgres error is captured and turned into a wasmtime trap that carries the SQLSTATE and **message only**.
+   - **A7:** DETAIL, HINT and CONTEXT are dropped when the error is re-raised to the caller. Unique-violation DETAIL leaks hidden keys.
+   - There are no subtransactions, so the first SQL error ends the run. No PG call happens between the catch and the re-raise at the `wasm_run` boundary.
+5. **Result:** a JSON array of objects `{col: text|null}`, built with the type output functions, at most `pg_wasmos.max_result_bytes` (1MB, larger is fatal).
+   - If the guest exports `wasmos_alloc(i32) -> i32`, the host calls it, copies the JSON in (bounds-checked again), and returns `(ptr << 32) | len`.
+   - Otherwise it returns `SPI_processed`.
+6. `sql_calls <= pg_wasmos.max_sql_calls` (1000).
+
+## 5. Limits
+
+| Limit | Mechanism | Default GUC (SUSET) |
+|---|---|---|
+| CPU | wasmtime fuel = `fuel` arg; out-of-fuel trap -> SQLSTATE 54000 | `pg_wasmos.max_fuel` 1e10 |
+| Wall clock (wasm and SPI) | **A8:** two Postgres timeouts registered via `RegisterTimeout`. TICK (10ms) does `engine.increment_epoch()` in the handler, which is just an atomic add. The epoch-deadline callback runs on the backend thread: it traps if `InterruptPending` or the deadline has passed, otherwise it re-arms TICK. DEADLINE sets `QueryCancelPending`/`InterruptPending` and bumps the epoch, so SPI is cancelled at its next CHECK_FOR_INTERRUPTS. The result is mapped to SQLSTATE 57014 "pg_wasmos: wall-clock limit". There are no threads in the backend. | `pg_wasmos.max_runtime_ms` 5000 |
+| Guest linear memory | `StoreLimits`: memory_size cap, 1 memory, 1 table, 10k table elements, 1 instance, `trap_on_grow_failure(true)` | `pg_wasmos.max_memory_mb` 64 |
+| Native stack | `Config::max_wasm_stack(512KiB)` | n/a |
+| Postgres-side memory and disk | forced `work_mem`/`temp_file_limit`; guest cannot SET (A5) or `set_config` (A6) | see §3.6 |
+
+Engine config: Cranelift; `consume_fuel(true)`; `epoch_interruption(true)`; `wasm_threads(false)`; no WASI.
+**A9:** `signals_based_traps(false)` (with small memory reservations), so we don't install SIGSEGV handlers or reserve 4GB of virtual memory per instance inside a Postgres backend. This is to be re-measured in the optimisation phase.
+
+## 6. Error and unwind discipline
+
+- `wasm_run` is `#[pg_extern]` (pg_guard).
+- Inside the host function, every PG call is wrapped so that a PG ERROR or a Rust panic becomes a `wasmtime::Error`. Neither a longjmp nor a panic ever crosses wasm frames.
+- After `call()` returns Err, we leave the sandbox scope (no PG calls) and `ereport(ERROR)` with the mapped SQLSTATE.
+- SQLSTATEs:
+
+  | Condition | SQLSTATE |
+  |---|---|
+  | fuel | 54000 |
+  | deadline | 57014 |
+  | memory | 53200 |
+  | denied statement or function | 42501 |
+  | bad pointer or other trap | 38000 |
+  | guest SQL error | original code, message only |
+
+## 7. Layout
+
+```
+pg_wasmos/                 pgrx crate (repo subdir)
+  src/lib.rs               GUCs, _PG_init, wasm_run, schema SQL (extension_sql!)
+  src/sandbox.rs           role/GUC/timeout enter-leave, role validation
+  src/engine.rs            Engine config, StoreLimits, epoch/timeout plumbing
+  src/syscall.rs           sys_sql: bounds, gate, SPI, result marshalling
+  src/gate.rs              parse gate + post_parse_analyze denylist
+  src/tests/mod.rs         #[pg_test] harness helpers (roles, fixtures)
+  src/tests/correctness.rs
+  src/tests/redteam.rs
+  guests/*.wat             hostile + benign guest modules (compiled with `wat` under feature pg_test)
+scripts/ci.sh              build + `cargo pgrx test pg17` + summary
+```
+
+## 8. Test policy
+
+- A red-team test asserts the **safe** outcome.
+- A failing red-team test is a confirmed hole. It stays enabled (never `#[ignore]`) and is logged in STATUS.md under "Confirmed security holes".
+- If an attack succeeds by design (for example, catalog names are readable by PUBLIC), the test asserts the current behaviour, is named `known_gap_*`, and the gap is documented.
