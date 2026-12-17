@@ -3,7 +3,7 @@
 use crate::engine;
 use crate::gate::IN_GUEST;
 use pgrx::pg_sys;
-use pgrx::prelude::*;
+
 use std::ffi::CString;
 use std::sync::atomic::Ordering;
 
@@ -54,24 +54,9 @@ pub fn validate_role(name: &str) -> Result<pg_sys::Oid, String> {
         return Err(format!("guest role \"{name}\" does not exist"));
     }
     // Must run inside `host_scope` (search_path = pg_catalog); names are qualified anyway.
-    let (bad, owns_db): (bool, bool) = Spi::connect(|c| {
-        let q = "SELECT \
-            EXISTS (SELECT 1 FROM pg_catalog.pg_roles r \
-                    WHERE (r.rolsuper OR r.rolbypassrls OR r.rolreplication \
-                           OR pg_catalog.left(r.rolname, 3) OPERATOR(pg_catalog.=) 'pg_') \
-                      AND pg_catalog.pg_has_role($1, r.oid, 'MEMBER')), \
-            EXISTS (SELECT 1 FROM pg_catalog.pg_database d \
-                    WHERE d.oid OPERATOR(pg_catalog.=) (SELECT oid FROM pg_catalog.pg_database \
-                                                        WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database()) \
-                      AND d.datdba OPERATOR(pg_catalog.=) $1)";
-        let t = c.select(q, Some(1), &[oid.into()])?;
-        let row = t.first();
-        Ok::<_, spi::Error>((
-            row.get::<bool>(1)?.unwrap_or(true),
-            row.get::<bool>(2)?.unwrap_or(true),
-        ))
-    })
-    .map_err(|e| format!("role validation failed: {e}"))?;
+    // One prepared statement (O3), kept for the life of the backend.
+    let (bad, owns_db): (bool, bool) =
+        crate::host::role_flags(oid).map_err(|e| format!("role validation failed: {e}"))?;
     if bad {
         return Err(format!(
             "guest role \"{name}\" is or is a member of a superuser, BYPASSRLS, REPLICATION or pg_* role"

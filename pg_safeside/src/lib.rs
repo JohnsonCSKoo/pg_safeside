@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 mod engine;
 mod gate;
+mod host;
 mod memlimit;
 mod modcache;
 mod sandbox;
@@ -329,14 +330,7 @@ fn role_name(oid: pg_sys::Oid) -> String {
 /// restoring the previous user id afterwards. Must be called inside `sandbox::host_scope` so the
 /// statements run under a pinned `search_path` and are immune to GUCs chosen by the caller or the
 /// guest (A10).
-fn as_extension_owner<R>(f: impl FnOnce() -> R) -> R {
-    let owner: pg_sys::Oid = Spi::get_one_with_args::<pg_sys::Oid>(
-        "SELECT extowner FROM pg_catalog.pg_extension WHERE extname OPERATOR(pg_catalog.=) $1",
-        &[EXT_NAME.into()],
-    )
-    .ok()
-    .flatten()
-    .unwrap_or_else(|| raise(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("{EXT_NAME}: extension owner not found")));
+fn as_extension_owner<R>(owner: pg_sys::Oid, f: impl FnOnce() -> R) -> R {
     let mut uid = pg_sys::InvalidOid;
     let mut sec: i32 = 0;
     unsafe {
@@ -412,9 +406,10 @@ fn wasm_run(module: &[u8], entry: &str, fuel: i64) -> JsonB {
         .get()
         .map(|c| c.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let owner = match sandbox::host_scope(|| {
+    let (owner, ext_owner) = match sandbox::host_scope(|| {
         gate::refresh_denylist();
-        sandbox::validate_role(&role_str)
+        let ext_owner = host::extension_owner();
+        sandbox::validate_role(&role_str).map(|o| (o, ext_owner))
     }) {
         Ok(o) => o,
         Err(m) => raise(
@@ -439,29 +434,10 @@ fn wasm_run(module: &[u8], entry: &str, fuel: i64) -> JsonB {
     let hash: Vec<u8> = hash_arr.to_vec();
 
     // --- host writes as extension owner (4), in their own GUC nest level (A10) ---
+    // O3: one prepared statement for blob + process (the extension owner was looked up above, once).
     let pid: i64 = sandbox::host_scope(|| {
-        as_extension_owner(|| {
-            Spi::run_with_args(
-                "INSERT INTO os.blob (hash, bytes, size) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-                &[hash.as_slice().into(), module.into(), (module.len() as i32).into()],
-            )
-            .unwrap_or_else(|e| raise(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("{EXT_NAME}: {e}")));
-            Spi::connect_mut(|c| {
-                let t = c.update(
-                    "INSERT INTO os.process (owner_role, module_hash, fuel_budget, entry, invoker) \
-                     VALUES ($1::pg_catalog.name, $2, $3, $4, $5::pg_catalog.name) RETURNING pid",
-                    None,
-                    &[
-                        role_str.as_str().into(),
-                        hash.as_slice().into(),
-                        fuel.into(),
-                        entry.into(),
-                        invoker.as_str().into(),
-                    ],
-                )?;
-                Ok::<_, spi::Error>(t.first().get_one::<i64>()?.unwrap_or(0))
-            })
-            .unwrap_or_else(|e| raise(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("{EXT_NAME}: {e}")))
+        as_extension_owner(ext_owner, || {
+            host::insert_blob_and_process(&hash, module, &role_str, fuel, entry, &invoker)
         })
     });
 
@@ -518,26 +494,18 @@ fn wasm_run(module: &[u8], entry: &str, fuel: i64) -> JsonB {
             let elapsed_ms = elapsed.as_millis() as i64;
             let secs = elapsed.as_secs_f64();
             sandbox::host_scope(|| {
-                as_extension_owner(|| {
-                    Spi::run_with_args(
-                        "INSERT INTO os.audit (pid, owner_role, invoker, module_hash, entry, fuel_budget, \
-                         fuel_used, sql_calls, status, detail, started_at, finished_at) \
-                         VALUES ($1, $2::pg_catalog.name, $3::pg_catalog.name, $4, $5, $6, $7, $8, 'ok', NULL, \
-                         pg_catalog.clock_timestamp() OPERATOR(pg_catalog.-) pg_catalog.make_interval(secs => $9), \
-                         pg_catalog.clock_timestamp())",
-                        &[
-                            pid.into(),
-                            role_str.as_str().into(),
-                            invoker.as_str().into(),
-                            hash.as_slice().into(),
-                            entry.into(),
-                            fuel.into(),
-                            (outcome.fuel_used as i64).into(),
-                            (outcome.sql_calls as i32).into(),
-                            secs.into(),
-                        ],
-                    )
-                    .unwrap_or_else(|e| raise(PgSqlErrorCode::ERRCODE_INTERNAL_ERROR, format!("{EXT_NAME}: {e}")));
+                as_extension_owner(ext_owner, || {
+                    host::insert_audit(
+                        pid,
+                        &role_str,
+                        &invoker,
+                        &hash,
+                        entry,
+                        fuel,
+                        outcome.fuel_used as i64,
+                        outcome.sql_calls as i32,
+                        secs,
+                    );
                 })
             });
             JsonB(serde_json::json!({

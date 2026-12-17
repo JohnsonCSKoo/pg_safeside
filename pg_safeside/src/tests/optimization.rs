@@ -192,3 +192,61 @@ fn rt_cache_respects_lowered_caps() {
     bad.extend(expect_fail("max_module_bytes lowered after caching", &o, &["54000"]));
     assert_none(bad);
 }
+
+// ---------------------------------------------------------------------------------------------
+// O3: host bookkeeping through kept plans
+// ---------------------------------------------------------------------------------------------
+
+#[pg_test]
+fn c_host_rows_written_once_per_module_and_once_per_run() {
+    setup();
+    guest_role("tenant_a");
+    let m = const_module(910_041);
+    let hex = bytea_lit(&digest(&m));
+    let (p0, a0, b0) = os_counts();
+    assert_eq!(ok_result(&m), 910_041);
+    assert_eq!(ok_result(&m), 910_041);
+    assert_eq!(ok_result(&m), 910_041);
+    let (p1, a1, b1) = os_counts();
+    assert_eq!((p1 - p0, a1 - a0, b1 - b0), (3, 3, 1), "3 process rows, 3 audit rows, 1 blob row");
+    // the process row carries the same hash, role, entry and invoker as before
+    assert_eq!(
+        q_i64(&format!(
+            "SELECT count(*) FROM os.process WHERE module_hash = {hex} AND owner_role = 'tenant_a' \
+             AND entry = 'run' AND fuel_budget = {FUEL} AND invoker = current_user"
+        )),
+        3
+    );
+    assert_eq!(
+        q_i64(&format!(
+            "SELECT count(*) FROM os.audit a JOIN os.process p USING (pid) WHERE a.module_hash = {hex} \
+             AND a.status = 'ok' AND a.owner_role = p.owner_role AND a.invoker = p.invoker AND a.finished_at >= a.started_at"
+        )),
+        3
+    );
+    assert_eq!(q_i64(&format!("SELECT size FROM os.blob WHERE hash = {hex}")), m.len() as i64);
+}
+
+#[pg_test]
+fn c_host_statements_survive_invalidation_and_hostile_search_path() {
+    setup();
+    guest_role("tenant_a");
+    let m = const_module(910_051);
+    assert_eq!(ok_result(&m), 910_051);
+    // relcache / plan invalidation of every table the kept plans use
+    exec("ALTER TABLE os.audit ADD COLUMN o3_probe int");
+    exec("ALTER TABLE os.process ADD COLUMN o3_probe int");
+    exec("ALTER TABLE os.blob ADD COLUMN o3_probe int");
+    assert_eq!(ok_result(&m), 910_051);
+    // a search_path with a decoy schema holding look-alike tables must not matter
+    exec("CREATE SCHEMA o3_decoy");
+    exec("CREATE TABLE o3_decoy.blob (hash bytea, bytes bytea, size int)");
+    exec("CREATE TABLE o3_decoy.process (pid bigint)");
+    exec("CREATE TABLE o3_decoy.audit (id int)");
+    set_local("search_path", "o3_decoy, pg_temp, public");
+    let (_, a0, _) = os_counts();
+    assert_eq!(ok_result(&m), 910_051);
+    set_local("search_path", "public");
+    assert_eq!(q_i64("SELECT count(*) FROM o3_decoy.blob") + q_i64("SELECT count(*) FROM o3_decoy.audit"), 0);
+    assert_eq!(os_counts().1, a0 + 1);
+}
