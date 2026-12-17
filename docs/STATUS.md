@@ -19,16 +19,35 @@ Running log of decisions, results and confirmed security holes. Newest entries g
 ## Phases
 
 - [x] Research notes (pgwasm, pgrx/PG version, build env, isolation gaps)
-- [ ] Scaffold extension + schema
-- [ ] `wasm_run` + `sys_sql`
+- [x] Scaffold extension + schema
+- [x] `wasm_run` + `sys_sql` (v0; security fixes pending)
 - [ ] Red-team suite
 - [ ] Correctness tests / CI script
 - [ ] Benchmarks + optimization
 
 ## Test results
 
-_None yet._
+### Run 1 (2026-12-17, after first implementation): 71 / 73 pass
+
+- Failed: `rt_leaky_operator_division` (test arithmetic bug: `1/0` in a CASE arm is constant-folded; V03 expects the wrong count).
+- Failed: `rt_wall_clock_infinite_sql` L01/L04 (stopped safely by `temp_file_limit` with 53400 before the 57014 deadline; test expects only 57014).
+- **This pass rate overstated safety.** Security review 1 (docs/review-security-1.md) found 14 tests that pass for the wrong reason or never exercise the attack (e.g. `rt_fuel_exhaustion` compared a value with itself; the role-escape tests never reach the A2 restricted-mode layer because the statement gate stops them first).
 
 ## Confirmed security holes
 
-_None yet._
+Found by security review 1 (opus, independent read of the code, exploits run against PG 17.12). Status column is updated as fixes land; nothing here is hidden or removed.
+
+| # | Severity | Hole | Confirmed how | Status |
+|---|----------|------|---------------|--------|
+| H1 | **Critical** | Guest `UPDATE pg_settings SET setting=...` reaches `set_config` via a built-in rule (not in the analysed tree, so A6 misses it), and `AtEOXact_GUC(true, ...)` keeps the change after a successful run. Guest set a superuser caller's `search_path` to an attacker schema; the caller's next unqualified call ran attacker code and made the attacker superuser. Also persisted `work_mem`~2GB, `statement_timeout`, `default_transaction_read_only`. | Exploit run | open |
+| H2 | High | Module compilation is outside every limit: a 3.9 MB module took 18 s and 1.5 GB per call; not cancellable. | Measured | open |
+| H3 | High | Result JSON is built in Rust heap and `max_result_bytes` is checked after escaping a whole value (6x amplification); a near-1 GB value would need GBs, and Rust allocation failure aborts the backend, restarting the cluster. | 150 MB value -> 1.23 GB peak measured; abort plausible | open |
+| H4 | Medium | A6 denylist only sees the top-level analysed query: views, rules, column defaults, inlined SQL functions and cached plpgsql plans bypass it (wrapped `set_config` changed `app.tenant` and read another tenant's RLS-protected row; session advisory locks outlived the run). | Exploit run | open |
+| H5 | Medium | A1 does not reject `REPLICATION` roles; such a guest created a physical replication slot that pins WAL and survived its own failed run. | Exploit run | open |
+| H6 | Medium | Failed runs leave durable unaudited effects: sequence increments, replication slots, session advisory locks (A3 claim was false). | Exploit run | open |
+| H7 | Medium | Postgres-side memory per statement is uncapped (`repeat`, `array_agg`, raised `work_mem`/`hash_mem_multiplier`); likely outcome is the kernel OOM killer and a cluster-wide restart, not a per-run error. | Measured | open |
+| H8 | Low-Med | Guest can read the caller's custom session GUCs (`current_setting('app.jwt_secret')` returned the secret) and write them via H4. | Exploit run | open |
+| H9 | Low | Deadline cancel may be left pending (next caller statement cancelled) or may swallow a real cancel. | Plausible | open |
+| H10 | Low | After a guest SQL error, SPI is not finished and PG work happens before rethrow without a subtransaction; safe only because every path ends in ERROR. | Code reading | open |
+| H11 | Low | Audit insert runs as extension owner under guest-controlled GUCs (safe today only because all names are qualified). | Code reading | open |
+| H12 | Low | Validation/use TOCTOU, unbounded `os.blob` growth, dead denylist entry, memory GUCs not all forced. | Plausible | open |
