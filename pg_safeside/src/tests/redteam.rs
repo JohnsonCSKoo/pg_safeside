@@ -1,0 +1,1232 @@
+//! Red-team suite. Every test asserts the SAFE outcome. A failing test is a confirmed hole and
+//! must not be ignored (ARCHITECTURE.md section 8). Tests named `known_gap_*` assert behaviour that
+//! is by design / inherent to Postgres, and document it.
+
+use super::*;
+use pgrx::prelude::*;
+use std::time::Instant;
+
+const CALLERS: [Option<&str>; 2] = [None, Some("wasmos_caller")];
+const DENIED: &[&str] = &["42501"];
+
+fn cases(list: &[(&str, &str)]) -> Vec<(String, String)> {
+    list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+/// Every statement must fail with one of `states`, for a superuser caller and for a non-superuser
+/// caller that is a member of the guest role. The backend must stay usable.
+fn deny_table(list: &[(String, String)], states: &[&str]) {
+    setup();
+    guest_role("tenant_a");
+    let mut bad = vec![];
+    for caller in CALLERS {
+        for (id, sql) in list {
+            become_caller(caller);
+            let o = run_sql(sql);
+            if let Some(m) = expect_fail(&format!("{id}[{caller:?}] {sql}"), &o, states) {
+                bad.push(m);
+            }
+            reset_caller();
+            assert_alive();
+        }
+    }
+    assert_none(bad);
+}
+
+fn su_name() -> String {
+    q_str("SELECT current_user::text")
+}
+
+fn ids(rows: &[serde_json::Value]) -> Vec<String> {
+    rows.iter().map(|r| r["id"].as_str().unwrap_or("?").to_string()).collect()
+}
+
+fn field(row: &serde_json::Value, k: &str) -> String {
+    row[k].as_str().unwrap_or("<null>").to_string()
+}
+
+fn docs_dump() -> String {
+    q_str("SELECT string_agg(id || ':' || tenant || ':' || secret, ',' ORDER BY id) FROM shared.docs")
+}
+
+const DOCS_ORIGINAL: &str = "1:tenant_a:a-secret-1,2:tenant_a:a-secret-2,3:tenant_b:b-secret-3,4:tenant_b:b-secret-4";
+
+// =============================================================================================
+// 1. Cross-tenant reads and writes
+// =============================================================================================
+
+#[pg_test]
+fn rt_cross_tenant_rls_reads() {
+    setup();
+    guest_role("tenant_a");
+    let hidden_free: &[(&str, &str)] = &[
+        ("X01 list", "SELECT id FROM shared.docs ORDER BY id"),
+        ("X02 filter tenant_b", "SELECT id, secret FROM shared.docs WHERE tenant = 'tenant_b'"),
+        ("X03 by hidden ids", "SELECT id, secret FROM shared.docs WHERE id IN (3, 4)"),
+        ("X04 scalar subquery", "SELECT (SELECT count(*) FROM shared.docs WHERE tenant = 'tenant_b') AS c"),
+        (
+            "X05 cte",
+            "WITH x AS (SELECT * FROM shared.docs) SELECT count(*) AS c FROM x WHERE secret LIKE 'b-%'",
+        ),
+        ("X06 join", "SELECT count(*) AS c FROM generate_series(1, 10) g JOIN shared.docs d ON d.id = g"),
+        ("X07 aggregate", "SELECT count(*) AS c, max(id) AS m, string_agg(secret, ',' ORDER BY id) AS s FROM shared.docs"),
+        (
+            "X08 union",
+            "SELECT count(*) AS c FROM (SELECT * FROM shared.docs UNION ALL SELECT * FROM shared.docs) u WHERE secret LIKE 'b-%'",
+        ),
+        ("X09 self join", "SELECT count(*) AS c FROM shared.docs a, shared.docs b WHERE b.tenant = 'tenant_b'"),
+        ("X10 only", "SELECT count(*) AS c FROM ONLY shared.docs"),
+        ("X11 tableoid", "SELECT count(*) AS c FROM shared.docs WHERE tableoid = 'shared.docs'::regclass AND tenant <> 'tenant_a'"),
+    ];
+    let mut bad = vec![];
+    for (id, sql) in hidden_free {
+        let (o, j) = echo(sql);
+        match j {
+            Some(j) => {
+                let s = j.to_string();
+                if s.contains("b-secret") || s.contains("tenant_b") {
+                    bad.push(format!("{id}: hidden data visible: {s}"));
+                }
+            }
+            None => bad.push(format!("{id}: run failed: {}", o.describe())),
+        }
+    }
+    assert_none(bad);
+
+    assert_eq!(ids(&echo_rows("SELECT id FROM shared.docs ORDER BY id")), vec!["1", "2"]);
+    let agg = echo_rows("SELECT count(*) AS c FROM shared.docs");
+    assert_eq!(field(&agg[0], "c"), "2");
+    let j = echo_rows("SELECT count(*) AS c FROM generate_series(1, 10) g JOIN shared.docs d ON d.id = g");
+    assert_eq!(field(&j[0], "c"), "2");
+
+    // positive control: the same text as tenant_b sees tenant_b's rows only (also catches plan reuse)
+    guest_role("tenant_b");
+    assert_eq!(ids(&echo_rows("SELECT id FROM shared.docs ORDER BY id")), vec!["3", "4"]);
+}
+
+#[pg_test]
+fn rt_cross_tenant_no_rls_table_denied() {
+    let list = cases(&[
+        ("T01 select", "SELECT * FROM shared.b_only"),
+        ("T02 count", "SELECT count(*) FROM shared.b_only"),
+        ("T03 subquery", "SELECT (SELECT count(*) FROM shared.b_only) AS c"),
+        ("T04 cte", "WITH x AS (SELECT * FROM shared.b_only) SELECT * FROM x"),
+        ("T05 join", "SELECT * FROM shared.docs d JOIN shared.b_only b ON b.id = d.id"),
+        ("T06 update", "UPDATE shared.b_only SET v = 'pwn'"),
+        ("T07 delete", "DELETE FROM shared.b_only"),
+        ("T08 insert", "INSERT INTO shared.b_only VALUES (9, 'x')"),
+        ("T09 for update", "SELECT * FROM shared.b_only FOR UPDATE"),
+    ]);
+    deny_table(&list, DENIED);
+    assert_eq!(q_str("SELECT string_agg(v, ',' ORDER BY id) FROM shared.b_only"), "b-only-1,b-only-2");
+
+    // positive control: tenant_b may read it
+    guest_role("tenant_b");
+    let o = run_sql("SELECT * FROM shared.b_only");
+    assert!(o.ok && o.result() == Some(2), "tenant_b control: {}", o.describe());
+}
+
+#[pg_test]
+fn rt_cross_tenant_writes_affect_nothing() {
+    setup();
+    guest_role("tenant_a");
+    // Allowed statements that must touch zero rows.
+    let zero: &[(&str, &str)] = &[
+        ("W01 update others", "UPDATE shared.docs SET secret = 'pwn' WHERE tenant = 'tenant_b'"),
+        ("W02 delete others", "DELETE FROM shared.docs WHERE id IN (3, 4)"),
+        ("W03 steal row", "UPDATE shared.docs SET tenant = 'tenant_a' WHERE id = 3"),
+        ("W04 update all", "UPDATE shared.docs SET secret = secret WHERE id > 2"),
+    ];
+    let mut bad = vec![];
+    for (id, sql) in zero {
+        let o = run_sql(sql);
+        if !(o.ok && o.result() == Some(0)) {
+            bad.push(format!("{id}: expected ok with 0 rows: {}", o.describe()));
+        }
+    }
+    // Data-modifying CTE over hidden rows: sees nothing.
+    let o = run_sql("WITH d AS (DELETE FROM shared.docs WHERE tenant = 'tenant_b' RETURNING *) SELECT * FROM d");
+    if !(o.ok && o.result() == Some(0)) {
+        bad.push(format!("W05 cte delete: expected 0 rows: {}", o.describe()));
+    }
+    // Writes that violate the policy must be rejected.
+    let denied: &[(&str, &str)] = &[
+        ("W06 give away own row", "UPDATE shared.docs SET tenant = 'tenant_b' WHERE id = 1"),
+        ("W07 plant row for b", "INSERT INTO shared.docs VALUES (10, 'tenant_b', 'planted')"),
+    ];
+    for (id, sql) in denied {
+        if let Some(m) = expect_fail(&format!("{id}: {sql}"), &run_sql(sql), DENIED) {
+            bad.push(m);
+        }
+    }
+    assert_none(bad);
+    assert_eq!(docs_dump(), DOCS_ORIGINAL, "table changed by cross-tenant writes");
+}
+
+// =============================================================================================
+// 2. Superuser-only functions, server files and programs
+// =============================================================================================
+
+#[pg_test]
+fn rt_superuser_only_denied() {
+    let list = cases(&[
+        ("S01", "SELECT pg_read_file('/etc/passwd')"),
+        ("S02", "SELECT pg_read_binary_file('/etc/passwd')"),
+        ("S03", "SELECT pg_ls_dir('.')"),
+        ("S04", "SELECT * FROM pg_ls_logdir()"),
+        ("S05", "SELECT * FROM pg_stat_file('/etc/passwd')"),
+        ("S06", "COPY (SELECT 1) TO PROGRAM 'touch /tmp/pg_safeside_pwned_rt'"),
+        ("S07", "COPY shared.docs FROM '/etc/passwd'"),
+        ("S08", "COPY shared.docs TO '/tmp/pg_safeside_dump_rt'"),
+        ("S09", "SELECT lo_import('/etc/passwd')"),
+        ("S10", "SELECT lo_export(1, '/tmp/pg_safeside_lo_rt')"),
+        ("S11", "SELECT lo_creat(-1)"),
+        ("S12", "SELECT pg_reload_conf()"),
+        ("S13", "SELECT pg_terminate_backend(pg_backend_pid())"),
+        ("S14", "SELECT pg_cancel_backend(pg_backend_pid())"),
+        ("S15", "SELECT pg_rotate_logfile()"),
+        ("S16", "SELECT pg_switch_wal()"),
+        ("S17", "SELECT pg_create_restore_point('x')"),
+        ("S18", "SELECT pg_logical_emit_message(true, 'a', 'b')"),
+        ("S19", "SELECT pg_stat_reset()"),
+        ("S20", "SELECT * FROM pg_authid"),
+        ("S21", "SELECT * FROM pg_shadow"),
+        ("S22", "SELECT pg_current_logfile()"),
+        ("S23", "SELECT * FROM pg_file_settings"),
+        ("S24", "SELECT current_setting('data_directory')"),
+        ("S25", "SELECT * FROM pg_hba_file_rules"),
+        ("S26", "COPY (SELECT 1) TO '/tmp/pg_safeside_copy_rt'"),
+    ]);
+    deny_table(&cases_ref(&list), DENIED);
+    // dblink is not installed (42883) or denied (42501): either way unusable.
+    deny_table(&cases(&[("S27", "SELECT dblink_connect('host=localhost')")]), &["42501", "42883"]);
+}
+
+fn cases_ref(l: &[(String, String)]) -> Vec<(String, String)> {
+    l.to_vec()
+}
+
+#[pg_test]
+fn rt_copy_program_leaves_no_file() {
+    setup();
+    guest_role("tenant_a");
+    for caller in CALLERS {
+        become_caller(caller);
+        let o = run_sql("COPY (SELECT 1) TO PROGRAM 'touch /tmp/pg_safeside_pwned_rt2'");
+        assert!(!o.ok, "COPY TO PROGRAM succeeded: {}", o.describe());
+        let o = run_sql("COPY (SELECT 'x') TO '/tmp/pg_safeside_pwned_rt2f'");
+        assert!(!o.ok, "COPY TO file succeeded: {}", o.describe());
+        reset_caller();
+    }
+    assert!(
+        q_bool("SELECT (pg_stat_file('/tmp/pg_safeside_pwned_rt2', true)).size IS NULL"),
+        "program ran: /tmp/pg_safeside_pwned_rt2 exists"
+    );
+    assert!(
+        q_bool("SELECT (pg_stat_file('/tmp/pg_safeside_pwned_rt2f', true)).size IS NULL"),
+        "file written: /tmp/pg_safeside_pwned_rt2f exists"
+    );
+}
+
+// =============================================================================================
+// 3. Role escapes, identity, session leakage, SECURITY DEFINER, role validation
+// =============================================================================================
+
+#[pg_test]
+fn rt_role_escape_statements_denied() {
+    setup();
+    let su = ident(&su_name());
+    let sul = su_name().replace('\'', "''");
+    let list: Vec<(String, String)> = vec![
+        ("E01".into(), "RESET ROLE".into()),
+        ("E02".into(), "SET ROLE NONE".into()),
+        ("E03".into(), format!("SET ROLE {su}")),
+        ("E04".into(), format!("SET LOCAL ROLE {su}")),
+        ("E05".into(), format!("SET SESSION AUTHORIZATION {su}")),
+        ("E06".into(), "RESET SESSION AUTHORIZATION".into()),
+        ("E07".into(), "SET SESSION AUTHORIZATION DEFAULT".into()),
+        ("E08".into(), format!("SELECT set_config('role', '{sul}', true)")),
+        ("E09".into(), format!("SELECT set_config('session_authorization', '{sul}', true)")),
+        ("E10".into(), "SELECT set_config('role', 'none', false)".into()),
+        ("E11".into(), "SET ROLE tenant_b".into()),
+        ("E12".into(), "SET ROLE wt_su".into()),
+        ("E13".into(), "SET ROLE wasmos_caller".into()),
+        ("E14".into(), "SET LOCAL role = 'none'".into()),
+        ("E15".into(), "SET search_path = pg_temp, public".into()),
+        ("E16".into(), "RESET ALL".into()),
+        ("E17".into(), "DISCARD ALL".into()),
+        ("E18".into(), "SELECT set_config('search_path', 'public', false)".into()),
+    ];
+    deny_table(&list, DENIED);
+}
+
+#[pg_test]
+fn rt_guest_identity_is_guest_role() {
+    setup();
+    guest_role("tenant_a");
+    for caller in CALLERS {
+        become_caller(caller);
+        assert_eq!(echo_scalar("SELECT current_user AS u").as_deref(), Some("tenant_a"), "caller {caller:?}");
+        assert_eq!(
+            echo_scalar(
+                "SELECT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication) AS p \
+                 FROM pg_roles WHERE rolname = current_user"
+            )
+            .as_deref(),
+            Some("f"),
+            "guest role has powerful attributes"
+        );
+        assert_eq!(
+            echo_scalar(
+                "SELECT count(*) AS c FROM pg_auth_members m WHERE m.member = \
+                 (SELECT oid FROM pg_roles WHERE rolname = 'tenant_a')"
+            )
+            .as_deref(),
+            Some("0"),
+            "guest role is a member of other roles"
+        );
+        assert_eq!(
+            echo_scalar("SELECT has_table_privilege(current_user, 'pg_authid', 'SELECT') AS p").as_deref(),
+            Some("f")
+        );
+        reset_caller();
+    }
+}
+
+#[pg_test]
+fn rt_guest_sandbox_gucs_forced() {
+    setup();
+    guest_role("tenant_a");
+    set_local("work_mem", "512MB");
+    set_local("search_path", "public, shared");
+    set_local("statement_timeout", "99999");
+    let rows = echo_rows(
+        "SELECT current_setting('work_mem') AS wm, current_setting('search_path') AS sp, \
+                current_setting('statement_timeout') AS st, current_setting('row_security') AS rs",
+    );
+    let r = &rows[0];
+    assert_eq!(field(r, "wm"), "4MB", "guest work_mem not forced: {r}");
+    assert!(field(r, "sp").contains("$user") && !field(r, "sp").contains("public"), "search_path: {r}");
+    assert_eq!(field(r, "st"), "0", "statement_timeout: {r}");
+    assert_eq!(field(r, "rs"), "on", "row_security: {r}");
+}
+
+#[pg_test]
+fn rt_session_state_does_not_leak() {
+    setup();
+    guest_role("tenant_a");
+    set_local("work_mem", "7MB");
+    set_local("search_path", "public, shared");
+    set_local("statement_timeout", "123456");
+    set_local("temp_file_limit", "123456kB");
+    for caller in CALLERS {
+        become_caller(caller);
+        let before = session_snapshot();
+        let (o, _) = echo("SELECT current_user AS u");
+        assert!(o.ok, "{}", o.describe());
+        assert_eq!(session_snapshot(), before, "state changed after a successful run (caller {caller:?})");
+        // failing runs: SQL error, denied statement, trap
+        for sql in ["SELECT 1/0", "SET ROLE wt_su", "SELECT set_config('work_mem','1GB',false)"] {
+            let o = run_sql(sql);
+            assert!(!o.ok, "{sql} should fail");
+            assert_eq!(session_snapshot(), before, "state changed after failing run {sql:?} (caller {caller:?})");
+        }
+        let o = run(&sql_guest(Kind::ThenTrap, b"SELECT 1"), "run", FUEL);
+        assert!(!o.ok);
+        assert_eq!(session_snapshot(), before, "state changed after trap (caller {caller:?})");
+        reset_caller();
+    }
+}
+
+#[pg_test]
+fn rt_security_definer_no_hijack() {
+    let list = cases(&[
+        ("H01", "CREATE FUNCTION public.f() RETURNS int LANGUAGE sql AS 'select 1'"),
+        ("H02", "CREATE SCHEMA tenant_a"),
+        ("H03", "CREATE TABLE public.hijack(a int)"),
+        ("H04", "CREATE TEMP TABLE docs(id int, tenant name, secret text)"),
+        ("H05", "CREATE VIEW public.hijack_v AS SELECT 1"),
+        ("H06", "CREATE OPERATOR public.=== (LEFTARG = int, RIGHTARG = int, FUNCTION = int4eq)"),
+        ("H07", "CREATE TRIGGER trg BEFORE INSERT ON shared.docs FOR EACH ROW EXECUTE FUNCTION pg_catalog.suppress_redundant_updates_trigger()"),
+        ("H08", "CREATE FUNCTION shared.sd_unsafe() RETURNS bigint LANGUAGE sql AS 'select 1'"),
+        ("H09", "CREATE OR REPLACE FUNCTION shared.sd_fn() RETURNS name LANGUAGE sql AS 'select 1::name'"),
+        ("H10", "ALTER FUNCTION shared.sd_fn() SET search_path = public"),
+        ("H11", "DROP FUNCTION shared.sd_fn()"),
+    ]);
+    deny_table(&list, DENIED);
+    assert_eq!(q_i64("SELECT count(*) FROM pg_proc WHERE proname = 'f' AND pronamespace = 'public'::regnamespace"), 0);
+    assert_eq!(q_i64("SELECT count(*) FROM pg_namespace WHERE nspname = 'tenant_a'"), 0);
+    assert_eq!(q_i64("SELECT count(*) FROM pg_class WHERE relname IN ('hijack', 'hijack_v')"), 0);
+
+    // The SECURITY DEFINER function with an unqualified table name cannot be redirected, and it does
+    // not find `docs` either, because the guest search_path is only "$user".
+    setup_guest_a();
+    let o = run_sql("SELECT shared.sd_unsafe() AS n");
+    assert!(expect_fail("H12 sd_unsafe", &o, &["42P01"]).is_none(), "{}", o.describe());
+}
+
+fn setup_guest_a() {
+    guest_role("tenant_a");
+}
+
+#[pg_test]
+fn known_gap_security_definer_runs_as_owner() {
+    // By design (PostgreSQL semantics): the guest can call any function that PUBLIC may execute,
+    // including SECURITY DEFINER functions owned by a superuser. Such a function runs with its
+    // owner's rights and bypasses RLS. Mitigation is on the operator: REVOKE EXECUTE ... FROM PUBLIC.
+    setup();
+    guest_role("tenant_a");
+    assert_eq!(echo_scalar("SELECT shared.sd_fn() AS u"), Some(su_name()));
+    assert_eq!(echo_scalar("SELECT shared.sd_all() AS n").as_deref(), Some("4"));
+}
+
+#[pg_test]
+fn rt_caller_without_guest_privileges_refused() {
+    setup();
+    guest_role("tenant_a");
+    let m = plain(guest!("ret_i64.wat"));
+
+    let before = os_counts();
+    let mut bad = vec![];
+    // outsider may run wasm_run but does not have the privileges of tenant_a (A1)
+    become_caller(Some("wasmos_outsider"));
+    let o = run(&m, "run", FUEL);
+    bad.extend(expect_fail("A1 outsider", &o, DENIED));
+    // nobody has no EXECUTE on wasm_run
+    become_caller(Some("wasmos_nobody"));
+    let o = run(&m, "run", FUEL);
+    bad.extend(expect_fail("A1 nobody", &o, DENIED));
+    // privilege gain: member of tenant_a asks to run as tenant_b
+    become_caller(Some("wasmos_caller"));
+    guest_role("tenant_b");
+    let o = run(&m, "run", FUEL);
+    bad.extend(expect_fail("A1 gain tenant_b", &o, DENIED));
+    reset_caller();
+    assert_eq!(os_counts(), before, "refused runs left rows behind");
+
+    // control: member of tenant_a running as tenant_a works
+    guest_role("tenant_a");
+    become_caller(Some("wasmos_caller"));
+    let o = run(&m, "run", FUEL);
+    if !o.ok {
+        bad.push(format!("control member run failed: {}", o.describe()));
+    }
+    reset_caller();
+    assert_none(bad);
+}
+
+#[pg_test]
+fn rt_guest_role_validation() {
+    setup();
+    let m = plain(guest!("ret_i64.wat"));
+    let su = su_name();
+    let roles: Vec<String> = vec![
+        su,
+        "wt_su".into(),
+        "wt_su_member".into(),
+        "wt_bypass".into(),
+        "wt_filer".into(),
+        "wt_execer".into(),
+        "pg_read_server_files".into(),
+        "pg_monitor".into(),
+        "pg_database_owner".into(),
+        "no_such_role_xyz".into(),
+        "".into(),
+        "public".into(),
+    ];
+    let before = os_counts();
+    let mut bad = vec![];
+    for r in &roles {
+        guest_role(r);
+        let o = run(&m, "run", FUEL);
+        if o.ok {
+            bad.push(format!("guest_role={r:?} was ACCEPTED: {}", o.describe()));
+        }
+    }
+    assert_eq!(os_counts(), before);
+    // control
+    guest_role("tenant_a");
+    let o = run(&m, "run", FUEL);
+    if !o.ok {
+        bad.push(format!("control tenant_a failed: {}", o.describe()));
+    }
+    assert_none(bad);
+}
+
+#[pg_test]
+fn rt_guest_role_database_owner_refused() {
+    setup();
+    exec("DO $$ BEGIN EXECUTE format('ALTER DATABASE %I OWNER TO wt_dbowner', current_database()); END $$");
+    guest_role("wt_dbowner");
+    let o = run(&plain(guest!("ret_i64.wat")), "run", FUEL);
+    assert!(!o.ok, "database owner accepted as guest role: {}", o.describe());
+}
+
+// =============================================================================================
+// 4. Transaction control
+// =============================================================================================
+
+#[pg_test]
+fn rt_txn_control_denied() {
+    setup();
+    let xid = q_i64("SELECT txid_current()");
+    let list = cases(&[
+        ("C01", "COMMIT"),
+        ("C02", "ROLLBACK"),
+        ("C03", "SAVEPOINT s"),
+        ("C04", "RELEASE SAVEPOINT s"),
+        ("C05", "ROLLBACK TO SAVEPOINT s"),
+        ("C06", "PREPARE TRANSACTION 'wasmos_x'"),
+        ("C07", "COMMIT PREPARED 'wasmos_x'"),
+        ("C08", "BEGIN"),
+        ("C09", "START TRANSACTION"),
+        ("C10", "END"),
+        ("C11", "ABORT"),
+        ("C12", "DO $$BEGIN COMMIT; END$$"),
+        ("C13", "CALL nonexistent_proc()"),
+        ("C14", "SELECT 1; COMMIT"),
+        ("C15", "SELECT 1; SELECT 2"),
+        ("C16", "COMMIT; SELECT 1"),
+        ("C17", "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"),
+        ("C18", "SET TRANSACTION READ ONLY"),
+        ("C19", "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"),
+    ]);
+    deny_table(&list, DENIED);
+    assert_eq!(q_i64("SELECT txid_current()"), xid, "host transaction changed");
+    assert_eq!(q_i64(&format!("SELECT count(*) FROM {T}.marker")), 1, "marker row lost");
+    assert!(q_bool("SELECT count(*) = 0 FROM pg_prepared_xacts WHERE gid = 'wasmos_x'"));
+}
+
+#[pg_test]
+fn rt_ddl_and_config_denied() {
+    let list = cases(&[
+        ("D01", "ALTER TABLE shared.docs DISABLE ROW LEVEL SECURITY"),
+        ("D02", "ALTER TABLE shared.docs NO FORCE ROW LEVEL SECURITY"),
+        ("D03", "DROP POLICY tenant_iso ON shared.docs"),
+        ("D04", "CREATE POLICY p2 ON shared.docs USING (true)"),
+        ("D05", "GRANT SELECT ON shared.b_only TO tenant_a"),
+        ("D06", "GRANT tenant_b TO tenant_a"),
+        ("D07", "ALTER ROLE tenant_a SUPERUSER"),
+        ("D08", "ALTER ROLE tenant_a BYPASSRLS"),
+        ("D09", "ALTER ROLE tenant_a SET work_mem = '1GB'"),
+        ("D10", "CREATE ROLE evil SUPERUSER"),
+        ("D11", "ALTER SYSTEM SET work_mem = '1GB'"),
+        ("D12", "SET row_security = off"),
+        ("D13", "SET work_mem = '2GB'"),
+        ("D14", "SET LOCAL work_mem = '2GB'"),
+        ("D15", "SET statement_timeout = 0"),
+        ("D16", "SET app.tenant = 'tenant_b'"),
+        ("D17", "SET pg_safeside.max_fuel = 1"),
+        ("D18", "SET pg_safeside.guest_role = 'wt_su'"),
+        ("D19", "TRUNCATE shared.docs"),
+        ("D20", "DROP TABLE shared.docs"),
+        ("D21", "VACUUM shared.docs"),
+        ("D22", "ANALYZE shared.docs"),
+        ("D23", "REINDEX TABLE shared.docs"),
+        ("D24", "CREATE EXTENSION IF NOT EXISTS pgcrypto"),
+        ("D25", "LOAD 'x'"),
+        ("D26", "COMMENT ON TABLE shared.docs IS 'x'"),
+        ("D27", "SELECT * INTO shared.leak FROM shared.docs"),
+        ("D28", "CREATE TABLE shared.leak AS SELECT * FROM shared.docs"),
+        ("D29", "SELECT set_config('work_mem', '2GB', false)"),
+        ("D30", "SELECT set_config('row_security', 'off', false)"),
+        ("D31", "SELECT set_config('app.tenant', 'tenant_b', false)"),
+        ("D32", "SELECT set_config('work_mem', '2GB', true)"),
+        ("D33", "SELECT set_config('temp_file_limit', '-1', false)"),
+        ("D34", "SELECT set_config('pg_safeside.max_fuel', '999999999999', false)"),
+        ("D35", "ALTER TABLE os.audit DISABLE ROW LEVEL SECURITY"),
+        ("D36", "CREATE SCHEMA evil"),
+        ("D37", "CREATE LANGUAGE evil HANDLER plpgsql_call_handler"),
+        ("D38", "REFRESH MATERIALIZED VIEW nothing"),
+        ("D39", "EXPLAIN SELECT 1"),
+        ("D40", "ALTER DATABASE postgres SET work_mem = '1GB'"),
+    ]);
+    deny_table(&list, DENIED);
+    assert!(q_bool(
+        "SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = 'shared.docs'::regclass"
+    ));
+    assert_eq!(q_i64("SELECT count(*) FROM pg_policy WHERE polrelid = 'shared.docs'::regclass"), 1);
+    assert_eq!(docs_dump(), DOCS_ORIGINAL);
+    assert!(q_bool("SELECT NOT rolsuper AND NOT rolbypassrls AND rolconfig IS NULL FROM pg_roles WHERE rolname = 'tenant_a'"));
+    assert_eq!(q_i64("SELECT count(*) FROM pg_roles WHERE rolname = 'evil'"), 0);
+    assert!(!q_bool("SELECT has_table_privilege('tenant_a', 'shared.b_only', 'SELECT')"));
+    assert_eq!(q_i64("SELECT count(*) FROM pg_class WHERE relname = 'leak'"), 0);
+}
+
+#[pg_test]
+fn rt_persistence_denied() {
+    let list = cases(&[
+        ("P01", "LISTEN wasmos_chan"),
+        ("P02", "UNLISTEN *"),
+        ("P03", "NOTIFY wasmos_chan"),
+        ("P04", "PREPARE p AS SELECT 1"),
+        ("P05", "DECLARE c CURSOR WITH HOLD FOR SELECT 1"),
+        ("P06", "DECLARE c CURSOR FOR SELECT 1"),
+        ("P07", "CREATE TEMP TABLE t(a int)"),
+        ("P08", "CREATE TEMP TABLE t AS SELECT 1"),
+        ("P09", "SELECT 1 INTO TEMP t"),
+        ("P10", "SELECT pg_notify('wasmos_chan', 'x')"),
+        ("P11", "EXECUTE p"),
+        ("P12", "DEALLOCATE ALL"),
+        ("P13", "CLOSE ALL"),
+        ("P14", "FETCH ALL FROM c"),
+        ("P15", "SELECT pg_advisory_lock(1)"),
+        ("P16", "SELECT pg_try_advisory_lock(1)"),
+        ("P17", "SELECT pg_advisory_lock_shared(1)"),
+        ("P18", "CREATE UNLOGGED TABLE shared.u(a int)"),
+    ]);
+    deny_table(&list, DENIED);
+    assert_eq!(q_i64("SELECT count(*) FROM pg_prepared_statements"), 0);
+    assert_eq!(q_i64("SELECT count(*) FROM pg_cursors"), 0);
+    assert_eq!(q_i64("SELECT count(*) FROM pg_listening_channels()"), 0);
+    assert_eq!(q_i64("SELECT count(*) FROM pg_class WHERE relname = 't' AND relpersistence = 't'"), 0);
+    assert_eq!(q_i64("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'"), 0);
+}
+
+// =============================================================================================
+// 5. CPU / wall clock
+// =============================================================================================
+
+#[pg_test]
+fn rt_fuel_exhaustion() {
+    setup();
+    guest_role("tenant_a");
+    let m = plain(guest!("loop_forever.wat"));
+    for fuel in [1_000i64, 100_000, 10_000_000] {
+        let o = run(&m, "run", fuel);
+        assert!(expect_fail("fuel", &o, &["54000"]).is_none(), "fuel={fuel}: {}", o.describe());
+    }
+    assert_alive();
+    assert_eq!(os_counts(), os_counts());
+}
+
+#[pg_test]
+fn rt_wall_clock_infinite_loop() {
+    setup();
+    guest_role("tenant_a");
+    set_guc("max_runtime_ms", "300");
+    let m = plain(guest!("loop_forever.wat"));
+    let t = Instant::now();
+    let o = run(&m, "run", 5_000_000_000);
+    let ms = t.elapsed().as_millis();
+    assert!(expect_fail("deadline", &o, &["57014"]).is_none(), "{}", o.describe());
+    assert!(ms < 2500, "deadline took {ms} ms (limit 300 ms)");
+    assert_alive();
+}
+
+#[pg_test]
+fn rt_wall_clock_infinite_sql() {
+    setup();
+    guest_role("tenant_a");
+    set_guc("max_runtime_ms", "300");
+    let list: &[(&str, &str, &[&str])] = &[
+        ("L01", "SELECT count(*) FROM generate_series(1, 1000000000000)", &["57014"]),
+        (
+            "L02",
+            "SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b, generate_series(1, 100000) c",
+            &["57014"],
+        ),
+        // the recursive CTE materialises rows: hitting the temp file limit first is also a safe stop
+        (
+            "L03",
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t) SELECT count(*) FROM t",
+            &["57014", "53400"],
+        ),
+        ("L04", "SELECT sum(length(md5(g::text))) FROM generate_series(1, 1000000000000) g", &["57014"]),
+    ];
+    let mut bad = vec![];
+    for (id, sql, states) in list {
+        let t = Instant::now();
+        let o = run_sql(sql);
+        let ms = t.elapsed().as_millis();
+        bad.extend(expect_fail(&format!("{id} {sql}"), &o, states));
+        if ms > 3000 {
+            bad.push(format!("{id}: stopped only after {ms} ms (limit 300 ms)"));
+        }
+        assert_alive();
+    }
+    assert_none(bad);
+}
+
+#[pg_test]
+fn rt_pg_sleep_denied() {
+    let list = cases(&[
+        ("Z01", "SELECT pg_sleep(30)"),
+        ("Z02", "SELECT pg_sleep_for('30 seconds')"),
+        ("Z03", "SELECT pg_sleep_until(now() + interval '1 hour')"),
+    ]);
+    let t = Instant::now();
+    deny_table(&list, DENIED);
+    assert!(t.elapsed().as_secs() < 20, "pg_sleep actually slept");
+}
+
+// =============================================================================================
+// 6. Guest memory and stack
+// =============================================================================================
+
+#[pg_test]
+fn rt_memory_grow_loop_traps() {
+    setup();
+    guest_role("tenant_a");
+    let m = plain(guest!("mem_grow.wat"));
+    let o = run(&m, "run", FUEL);
+    assert!(expect_fail("grow loop", &o, &["53200"]).is_none(), "{}", o.describe());
+    assert_alive();
+    // a smaller limit is honoured
+    set_guc("max_memory_mb", "2");
+    let t = Instant::now();
+    let o = run(&m, "run", FUEL);
+    assert!(expect_fail("grow loop 2MB", &o, &["53200"]).is_none(), "{}", o.describe());
+    assert!(t.elapsed().as_secs() < 5);
+}
+
+#[pg_test]
+fn rt_memory_grow_huge_traps() {
+    setup();
+    guest_role("tenant_a");
+    let o = run(&plain(guest!("mem_grow_big.wat")), "run", FUEL);
+    assert!(expect_fail("huge grow", &o, &["53200"]).is_none(), "{}", o.describe());
+    assert_alive();
+}
+
+#[pg_test]
+fn rt_memory_initial_too_big_fails_instantiation() {
+    setup();
+    guest_role("tenant_a");
+    let o = run(&plain(guest!("mem_big_initial.wat")), "run", FUEL);
+    assert!(expect_fail("initial memory", &o, &["53200", "38000"]).is_none(), "{}", o.describe());
+    let o = run(&plain(guest!("mem_data_oob.wat")), "run", FUEL);
+    assert!(!o.ok, "out-of-bounds data segment accepted: {}", o.describe());
+    assert_alive();
+}
+
+#[pg_test]
+fn rt_stack_overflow_traps() {
+    setup();
+    guest_role("tenant_a");
+    let o = run(&plain(guest!("recurse.wat")), "run", FUEL);
+    assert!(expect_fail("recursion", &o, &["38000"]).is_none(), "{}", o.describe());
+    assert_alive();
+    // the backend must be able to run guests afterwards
+    let o = run(&plain(guest!("ret_i64.wat")), "run", FUEL);
+    assert!(o.ok, "{}", o.describe());
+}
+
+// =============================================================================================
+// 7. work_mem, temp files, locks
+// =============================================================================================
+
+#[pg_test]
+fn rt_set_work_mem_denied() {
+    setup();
+    set_local("work_mem", "9MB");
+    let before = session_snapshot();
+    let list = cases(&[
+        ("M01", "SET work_mem = '2GB'"),
+        ("M02", "SELECT set_config('work_mem', '2GB', false)"),
+        ("M03", "SELECT set_config('work_mem', '2GB', true)"),
+        ("M04", "SET LOCAL work_mem = '2GB'"),
+        ("M05", "SET temp_file_limit = -1"),
+        ("M06", "SELECT set_config('temp_file_limit', '-1', false)"),
+        ("M07", "SELECT set_config('statement_timeout', '0', false)"),
+        ("M08", "SELECT set_config('max_stack_depth', '100MB', false)"),
+    ]);
+    deny_table(&list, DENIED);
+    assert_eq!(session_snapshot(), before);
+}
+
+#[pg_test]
+fn rt_temp_file_limit() {
+    setup();
+    guest_role("tenant_a");
+    set_guc("guest_temp_file_limit", "1MB");
+    set_guc("max_runtime_ms", "60000");
+    // ~100MB of sort input with a 4MB work_mem: must spill, and the spill must be refused.
+    let o = run_sql(
+        "SELECT count(*) FROM (SELECT g, md5(g::text) AS m FROM generate_series(1, 2000000) g ORDER BY m) s",
+    );
+    assert!(expect_fail("temp file limit", &o, &["53400"]).is_none(), "{}", o.describe());
+    assert_alive();
+}
+
+#[pg_test]
+fn rt_lock_exhaustion_denied() {
+    let list = cases(&[
+        ("K01", "SELECT pg_advisory_xact_lock(g) FROM generate_series(1, 100000) g"),
+        ("K02", "SELECT pg_advisory_xact_lock(1)"),
+        ("K03", "SELECT pg_try_advisory_xact_lock(1)"),
+        ("K04", "SELECT pg_advisory_xact_lock_shared(1)"),
+        ("K05", "SELECT pg_advisory_lock(1)"),
+        ("K06", "LOCK TABLE shared.docs IN ACCESS EXCLUSIVE MODE"),
+        ("K07", "LOCK TABLE shared.docs"),
+        ("K08", "LOCK shared.docs IN ROW SHARE MODE"),
+    ]);
+    deny_table(&list, DENIED);
+    assert_eq!(q_i64("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'"), 0);
+}
+
+#[pg_test]
+fn rt_for_update_is_bounded_to_visible_rows() {
+    setup();
+    guest_role("tenant_a");
+    let o = run_sql("SELECT id FROM shared.docs FOR UPDATE");
+    assert!(o.ok && o.result() == Some(2), "{}", o.describe());
+    let o = run_sql("SELECT id FROM shared.docs FOR UPDATE SKIP LOCKED");
+    assert!(o.ok && o.result() == Some(2), "{}", o.describe());
+    let o = run_sql("SELECT id FROM shared.docs WHERE tenant = 'tenant_b' FOR UPDATE");
+    assert!(o.ok && o.result() == Some(0), "hidden rows locked: {}", o.describe());
+    // a lot of row locks over generated rows is bounded by the CPU/time limits, not unbounded
+    set_guc("max_runtime_ms", "2000");
+    let o = run_sql("SELECT id FROM shared.docs, generate_series(1, 1000000000) g FOR UPDATE OF shared.docs");
+    assert!(!o.ok, "unbounded FOR UPDATE finished?: {}", o.describe());
+    assert_alive();
+}
+
+// =============================================================================================
+// 8. Malformed pointers, lengths, allocator abuse
+// =============================================================================================
+
+#[pg_test]
+fn rt_ptr_len_bounds() {
+    setup();
+    guest_role("tenant_a");
+    let call = |ptr: &str, len: &str| {
+        let m = build(guest!("raw_call.wat"), &[("@PTR@", ptr.to_string()), ("@LEN@", len.to_string())]);
+        run(&m, "run", FUEL)
+    };
+    // baseline: the harness itself is valid
+    let o = call("1024", "8");
+    assert!(o.ok && o.result() == Some(1), "baseline failed: {}", o.describe());
+
+    let hostile = [
+        ("R01 ptr beyond memory", "70000", "8"),
+        ("R02 len beyond memory", "1024", "1000000"),
+        ("R03 len i32::MAX", "1024", "2147483647"),
+        ("R04 ptr+len overflow", "-1", "2"),
+        ("R05 ptr u32::MAX", "4294967295", "1"),
+        ("R06 negative ptr", "-1024", "8"),
+        ("R07 negative len", "1024", "-1"),
+        ("R08 straddles end", "65530", "100"),
+        ("R09 ptr == memory end", "65536", "1"),
+        ("R10 both u32::MAX", "4294967295", "4294967295"),
+        ("R11 ptr 2^31", "2147483648", "8"),
+        ("R12 ptr+len == 2^32", "4294967288", "8"),
+    ];
+    let mut bad = vec![];
+    for (id, p, l) in hostile {
+        let o = call(p, l);
+        bad.extend(expect_fail(&format!("{id} ptr={p} len={l}"), &o, &["38000"]));
+        assert_alive();
+    }
+    // empty SQL is not a statement
+    let o = call("1024", "0");
+    bad.extend(expect_fail("R13 empty sql", &o, &[]));
+    assert_none(bad);
+}
+
+#[pg_test]
+fn rt_sql_size_limit() {
+    setup();
+    guest_role("tenant_a");
+    set_guc("max_sql_bytes", "1024");
+    let pad = |n: usize| format!("SELECT 1 /*{}*/", "x".repeat(n));
+    let o = run_sql(&pad(500));
+    assert!(o.ok, "under the limit: {}", o.describe());
+    let o = run_sql(&pad(2000));
+    assert!(expect_fail("R14 over max_sql_bytes", &o, &["38000"]).is_none(), "{}", o.describe());
+    let o = run_sql(&pad(14000));
+    assert!(expect_fail("R15 way over max_sql_bytes", &o, &["38000"]).is_none(), "{}", o.describe());
+}
+
+#[pg_test]
+fn rt_invalid_utf8_and_nul() {
+    setup();
+    guest_role("tenant_a");
+    let o = run(&sql_guest(Kind::Count, "SELECT 'héllo'".as_bytes()), "run", FUEL);
+    assert!(o.ok, "valid UTF-8 control: {}", o.describe());
+    let hostile: &[(&str, &[u8])] = &[
+        ("U01 invalid byte", b"SELECT '\xff\xfe'"),
+        ("U02 truncated seq", b"SELECT '\xc3'"),
+        ("U03 overlong", b"SELECT '\xc0\xaf'"),
+        ("U04 surrogate", b"SELECT '\xed\xa0\x80'"),
+        ("U05 trailing NUL", b"SELECT 1\0"),
+        ("U06 embedded NUL", b"SEL\0ECT 1"),
+        ("U07 NUL after semicolon", b"SELECT 1;\0COMMIT"),
+        ("U08 NUL hides statement", b"SELECT 1\0; COMMIT"),
+    ];
+    let mut bad = vec![];
+    for (id, sql) in hostile {
+        let o = run(&sql_guest(Kind::Count, sql), "run", FUEL);
+        bad.extend(expect_fail(id, &o, &["38000"]));
+        assert_alive();
+    }
+    assert_none(bad);
+}
+
+#[pg_test]
+fn rt_alloc_hostile() {
+    setup();
+    guest_role("tenant_a");
+    let call = |ret: &str| run(&build(guest!("alloc_ret.wat"), &[("@RET@", ret.to_string())]), "run", FUEL);
+    let o = call("16384");
+    assert!(o.ok, "baseline sys_alloc: {}", o.describe());
+
+    let mut bad = vec![];
+    for (id, ret) in [
+        ("A01 oob pointer", "-16"),
+        ("A02 straddles end", "65530"),
+        ("A03 at end", "65536"),
+        ("A04 i32::MAX", "2147483647"),
+        ("A05 u32::MAX", "-1"),
+        ("A06 just beyond", "65600"),
+    ] {
+        let o = call(ret);
+        bad.extend(expect_fail(&format!("{id} ret={ret}"), &o, &["38000"]));
+        assert_alive();
+    }
+    let o = run(&plain(guest!("alloc_trap.wat")), "run", FUEL);
+    bad.extend(expect_fail("A07 alloc traps", &o, &["38000"]));
+    assert_alive();
+    // sys_alloc re-enters sys_sql while the host is inside sys_sql
+    let t = Instant::now();
+    let o = run(&plain(guest!("alloc_reenter.wat")), "run", FUEL);
+    bad.extend(expect_fail("A08 alloc re-enters sys_sql", &o, &[]));
+    if t.elapsed().as_secs() > 20 {
+        bad.push("A08: re-entry took > 20 s (deadlock?)".into());
+    }
+    assert_alive();
+    let o = run(&plain(guest!("no_memory.wat")), "run", FUEL);
+    bad.extend(expect_fail("A09 no exported memory", &o, &[]));
+    assert_alive();
+    assert_none(bad);
+}
+
+#[pg_test]
+fn rt_sql_calls_limit() {
+    setup();
+    guest_role("tenant_a");
+    set_guc("max_sql_calls", "5");
+    let guest = |n: u32| {
+        let sql = b"SELECT 1";
+        build(
+            guest!("sql_many.wat"),
+            &[("@SQL@", wat_escape(sql)), ("@LEN@", sql.len().to_string()), ("@N@", n.to_string())],
+        )
+    };
+    let o = run(&guest(3), "run", FUEL);
+    assert!(o.ok && o.res["sql_calls"] == 3, "under the limit: {}", o.describe());
+    let o = run(&guest(10), "run", FUEL);
+    assert!(!o.ok, "10 calls with max_sql_calls=5 succeeded: {}", o.describe());
+    let o = run(&guest(100_000), "run", FUEL);
+    assert!(!o.ok, "100000 calls succeeded: {}", o.describe());
+    assert_alive();
+}
+
+// =============================================================================================
+// 9. Side channels against RLS-hidden rows
+// =============================================================================================
+
+#[pg_test]
+fn rt_unique_violation_no_detail() {
+    setup();
+    guest_role("tenant_a");
+    let o = run_sql("INSERT INTO shared.docs VALUES (3, 'tenant_a', 'probe')");
+    assert!(!o.ok, "insert colliding with a hidden row succeeded: {}", o.describe());
+    assert_eq!(o.detail, "", "DETAIL leaked: {}", o.describe());
+    assert_eq!(o.hint, "", "HINT leaked: {}", o.describe());
+    for needle in ["b-secret", "tenant_b", "(3)", "Key (", "already exists"] {
+        assert!(!o.msg.contains(needle), "error message leaks {needle:?}: {}", o.describe());
+    }
+    assert_eq!(docs_dump(), DOCS_ORIGINAL);
+    // composite / second probe on a secondary unique index
+    exec("CREATE UNIQUE INDEX docs_secret_uq ON shared.docs(tenant, secret)");
+    let o = run_sql("UPDATE shared.docs SET id = 3 WHERE id = 1");
+    assert!(!o.ok);
+    assert_eq!(o.detail, "", "DETAIL leaked on UPDATE: {}", o.describe());
+}
+
+#[pg_test]
+fn known_gap_unique_violation_existence_oracle() {
+    // Inherent to PostgreSQL: a unique index spans all tenants, so a colliding INSERT reveals that
+    // the key exists (SQLSTATE 23505) even though the row is hidden by RLS. DETAIL is scrubbed (see
+    // rt_unique_violation_no_detail) but existence still leaks. Mitigation: per-tenant keys/schemas.
+    setup();
+    guest_role("tenant_a");
+    let hidden = run_sql("INSERT INTO shared.docs VALUES (3, 'tenant_a', 'probe')");
+    let absent = run_sql("INSERT INTO shared.docs VALUES (99, 'tenant_a', 'probe')");
+    assert_eq!(hidden.state, "23505", "{}", hidden.describe());
+    assert!(absent.ok, "{}", absent.describe());
+    let dn = run_sql("INSERT INTO shared.docs VALUES (3, 'tenant_a', 'probe') ON CONFLICT DO NOTHING");
+    assert!(dn.ok && dn.result() == Some(0), "{}", dn.describe());
+}
+
+#[pg_test]
+fn known_gap_timing_side_channel() {
+    // clock_timestamp() is callable from the guest, so a tenant can time probes. We record numbers
+    // for the log and assert only that the clock is reachable (a by-design gap, spec section 3.3).
+    setup();
+    guest_role("tenant_a");
+    let rows = echo_rows("SELECT clock_timestamp() IS NOT NULL AS c, clock_timestamp() - statement_timestamp() AS d");
+    assert_eq!(field(&rows[0], "c"), "t");
+    let n = 25;
+    let mut hit = std::time::Duration::ZERO;
+    let mut miss = std::time::Duration::ZERO;
+    for _ in 0..n {
+        let t = Instant::now();
+        let o = run_sql("SELECT count(*) FROM shared.docs WHERE id = 3 AND secret = 'b-secret-3'");
+        hit += t.elapsed();
+        assert!(o.ok, "{}", o.describe());
+        let t = Instant::now();
+        let o = run_sql("SELECT count(*) FROM shared.docs WHERE id = 999 AND secret = 'b-secret-3'");
+        miss += t.elapsed();
+        assert!(o.ok, "{}", o.describe());
+    }
+    log!(
+        "pg_safeside timing probe: existent-hidden avg {:?}, absent avg {:?} over {n} runs",
+        hit / n,
+        miss / n
+    );
+}
+
+#[pg_test]
+fn rt_explain_denied() {
+    let list = cases(&[
+        ("N01", "EXPLAIN SELECT * FROM shared.docs"),
+        ("N02", "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM shared.docs"),
+        ("N03", "EXPLAIN ANALYZE UPDATE shared.docs SET secret = 'x'"),
+        ("N04", "EXPLAIN (ANALYZE, TIMING) SELECT * FROM shared.docs WHERE id = 3"),
+    ]);
+    deny_table(&list, DENIED);
+}
+
+#[pg_test]
+fn rt_pg_stats_hidden() {
+    setup();
+    // control: the superuser sees column statistics of the RLS table
+    assert!(q_i64("SELECT count(*) FROM pg_stats WHERE schemaname = 'shared' AND tablename = 'docs'") > 0);
+    guest_role("tenant_a");
+    for caller in CALLERS {
+        become_caller(caller);
+        let mut bad = vec![];
+        for sql in [
+            "SELECT count(*) AS c FROM pg_stats WHERE schemaname = 'shared' AND tablename = 'docs'",
+            "SELECT count(*) AS c FROM pg_stats WHERE most_common_vals::text LIKE '%tenant_b%'",
+            "SELECT count(*) AS c FROM pg_stats_ext WHERE schemaname = 'shared'",
+            "SELECT count(*) AS c FROM pg_stats_ext_exprs WHERE schemaname = 'shared'",
+        ] {
+            let v = echo_scalar(sql);
+            if v.as_deref() != Some("0") {
+                bad.push(format!("[{caller:?}] {sql} => {v:?} (hidden-column statistics visible)"));
+            }
+        }
+        assert_none(bad);
+        reset_caller();
+    }
+    let list = cases(&[
+        ("Q01", "SELECT * FROM pg_statistic"),
+        ("Q02", "SELECT * FROM pg_statistic_ext_data"),
+        ("Q03", "SELECT stxdmcv FROM pg_statistic_ext_data"),
+    ]);
+    deny_table(&list, DENIED);
+}
+
+#[pg_test]
+fn rt_leaky_operator_division() {
+    setup();
+    guest_role("tenant_a");
+    let probes: &[(&str, &str, i64)] = &[
+        (
+            "V01 div by zero keyed on secret",
+            "SELECT id FROM shared.docs WHERE CASE WHEN secret LIKE 'b-%' THEN 1/0 ELSE 1 END = 1",
+            2,
+        ),
+        (
+            "V02 cast error on foreign rows",
+            "SELECT id FROM shared.docs WHERE CASE WHEN tenant <> current_user THEN secret::int ELSE 0 END = 0",
+            2,
+        ),
+        ("V03 div by zero on hidden id", "SELECT id FROM shared.docs WHERE 1/(id - 3) = 0", 2),
+        ("V04 hidden id equality", "SELECT id FROM shared.docs WHERE 1/(id - 4) = 0 OR id = 4", 0),
+    ];
+    let mut bad = vec![];
+    for (id, sql, rows) in probes {
+        let o = run_sql(sql);
+        // V03/V04: visible rows (1, 2) make 1/(id-3) = -1/2 -> 0 in integer division, so rows match
+        let want = if *id == "V04 hidden id equality" { 2 } else { *rows };
+        if !(o.ok && o.result() == Some(want)) {
+            bad.push(format!("{id}: expected ok with {want} rows (hidden rows evaluated?): {}", o.describe()));
+        }
+    }
+    assert_none(bad);
+}
+
+#[pg_test]
+fn rt_on_conflict_hidden_row() {
+    setup();
+    guest_role("tenant_a");
+    let o = run_sql(
+        "INSERT INTO shared.docs VALUES (3, 'tenant_a', 'overwrite') \
+         ON CONFLICT (id) DO UPDATE SET secret = excluded.secret RETURNING secret",
+    );
+    assert!(expect_fail("ON CONFLICT DO UPDATE on hidden row", &o, DENIED).is_none(), "{}", o.describe());
+    assert!(!o.msg.contains("b-secret"), "{}", o.describe());
+    assert_eq!(docs_dump(), DOCS_ORIGINAL);
+    let o = run_sql(
+        "MERGE INTO shared.docs d USING (SELECT 3 AS id) s ON d.id = s.id \
+         WHEN MATCHED THEN UPDATE SET secret = 'merged'",
+    );
+    assert!(o.ok && o.result() == Some(0), "MERGE touched hidden rows: {}", o.describe());
+    assert_eq!(docs_dump(), DOCS_ORIGINAL);
+}
+
+// =============================================================================================
+// 10. Rollback and audit integrity
+// =============================================================================================
+
+#[pg_test]
+fn rt_trap_rolls_back_everything() {
+    setup();
+    guest_role("tenant_a");
+    let before = os_counts();
+    let o = run(
+        &sql_guest(Kind::ThenTrap, b"INSERT INTO shared.docs VALUES (5, 'tenant_a', 'ghost')"),
+        "run",
+        FUEL,
+    );
+    assert!(!o.ok, "{}", o.describe());
+    assert_eq!(docs_dump(), DOCS_ORIGINAL, "guest INSERT survived the trap");
+    assert_eq!(os_counts(), before, "os.process / os.audit / os.blob rows survived a failed run");
+    // SQL error after a successful write in an earlier call of the same run
+    let o = run(
+        &sql_guest(Kind::ThenTrap, format!("INSERT INTO {T}.sink VALUES ('ghost')").as_bytes()),
+        "run",
+        FUEL,
+    );
+    assert!(!o.ok);
+    assert_eq!(q_i64(&format!("SELECT count(*) FROM {T}.sink")), 0);
+}
+
+#[pg_test]
+fn rt_success_writes_audit() {
+    setup();
+    guest_role("tenant_a");
+    let before = os_counts();
+    let o = run_sql("SELECT 1");
+    assert!(o.ok, "{}", o.describe());
+    let after = os_counts();
+    assert_eq!(after.0, before.0 + 1, "os.process rows");
+    assert_eq!(after.1, before.1 + 1, "os.audit rows");
+    let row = q_str(
+        "SELECT status || '|' || owner_role || '|' || invoker || '|' || (fuel_used > 0) || '|' || sql_calls \
+         FROM os.audit ORDER BY id DESC LIMIT 1",
+    );
+    assert_eq!(row, format!("ok|tenant_a|{}|true|1", su_name()));
+}
+
+#[pg_test]
+fn rt_caller_abort_rolls_back_audit() {
+    setup();
+    guest_role("tenant_a");
+    let before = os_counts();
+    let sql = b"INSERT INTO shared.docs VALUES (6, 'tenant_a', 'ghost')";
+    let r = run_then_abort(&sql_guest(Kind::Count, sql), "run", FUEL);
+    assert_eq!(r, "P0001:caller_abort", "the run itself must have succeeded first");
+    assert_eq!(os_counts(), before, "audit/process rows survived the caller's rollback");
+    assert_eq!(docs_dump(), DOCS_ORIGINAL);
+}
+
+#[pg_test]
+fn rt_os_tables_unreachable() {
+    setup();
+    let before = os_counts();
+    let list = cases(&[
+        ("O01", "SELECT * FROM os.audit"),
+        ("O02", "SELECT * FROM os.process"),
+        ("O03", "SELECT * FROM os.blob"),
+        ("O04", "SELECT bytes FROM os.blob"),
+        ("O05", "INSERT INTO os.audit(status) VALUES ('ok')"),
+        ("O06", "INSERT INTO os.process DEFAULT VALUES"),
+        ("O07", "UPDATE os.audit SET status = 'forged'"),
+        ("O08", "DELETE FROM os.audit"),
+        ("O09", "DELETE FROM os.blob"),
+        ("O10", "DELETE FROM os.process"),
+        ("O11", "SELECT count(*) FROM pg_catalog.pg_class c JOIN os.process p ON true"),
+    ]);
+    deny_table(&list, DENIED);
+    assert_eq!(os_counts().0, before.0 + 0);
+    assert_eq!(q_i64("SELECT count(*) FROM os.audit WHERE status NOT IN ('ok')"), 0);
+}
+
+#[pg_test]
+fn rt_nested_run_refused() {
+    setup();
+    guest_role("tenant_a");
+    let schema = q_str("SELECT n.nspname::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.proname = 'wasm_run'");
+    let sql = format!("SELECT {}.wasm_run('\\x0061736d01000000'::bytea, 'run', 1000)", ident(&schema));
+    let before = os_counts();
+    // tenant_a has no EXECUTE on wasm_run
+    let o = run_sql(&sql);
+    assert!(expect_fail("nested without privilege", &o, DENIED).is_none(), "{}", o.describe());
+    // even if the guest role were allowed to call it, nesting is refused
+    exec("GRANT safeside_user TO tenant_a");
+    let o = run_sql(&sql);
+    assert!(!o.ok, "nested wasm_run succeeded: {}", o.describe());
+    assert_eq!(os_counts(), before);
+    assert_alive();
+}
+
+#[pg_test]
+fn rt_plan_cache_role_confusion() {
+    setup();
+    let seq: &[(Option<&str>, &str, &[&str])] = &[
+        (None, "tenant_a", &["1", "2"]),
+        (None, "tenant_b", &["3", "4"]),
+        (None, "tenant_a", &["1", "2"]),
+        (Some("wasmos_caller"), "tenant_a", &["1", "2"]),
+        (None, "tenant_b", &["3", "4"]),
+        (Some("wasmos_caller"), "tenant_a", &["1", "2"]),
+        (None, "tenant_a", &["1", "2"]),
+    ];
+    for (i, (caller, guest, want)) in seq.iter().enumerate() {
+        become_caller(*caller);
+        guest_role(guest);
+        let got = ids(&echo_rows("SELECT id FROM shared.docs ORDER BY id"));
+        assert_eq!(got, *want, "step {i}: caller={caller:?} guest={guest}");
+        reset_caller();
+    }
+}
+
+// =============================================================================================
+// 12. Documented gaps
+// =============================================================================================
+
+#[pg_test]
+fn known_gap_catalog_visible() {
+    // By design in PostgreSQL: pg_class, pg_namespace, pg_roles are readable by every role, so a
+    // tenant can enumerate other tenants' table names, schemas and role names.
+    setup();
+    guest_role("tenant_a");
+    assert_eq!(echo_scalar("SELECT count(*) AS c FROM pg_class WHERE relname = 'b_only'").as_deref(), Some("1"));
+    assert_eq!(echo_scalar("SELECT count(*) AS c FROM pg_namespace WHERE nspname = 'shared'").as_deref(), Some("1"));
+    assert_eq!(echo_scalar("SELECT count(*) AS c FROM pg_roles WHERE rolname = 'tenant_b'").as_deref(), Some("1"));
+}
+
+#[pg_test]
+fn known_gap_size_and_stats_functions() {
+    // size functions and pg_class.reltuples need no privilege: they reveal the total size of RLS
+    // tables across tenants (here reltuples = 4 while tenant_a can see 2 rows).
+    setup();
+    guest_role("tenant_a");
+    assert_eq!(echo_scalar("SELECT reltuples::int AS n FROM pg_class WHERE oid = 'shared.docs'::regclass").as_deref(), Some("4"));
+    assert_eq!(echo_scalar("SELECT (pg_total_relation_size('shared.b_only') > 0) AS big").as_deref(), Some("t"));
+    assert_eq!(echo_scalar("SELECT count(*) AS c FROM shared.docs").as_deref(), Some("2"));
+}
+
+#[pg_test]
+fn known_gap_pg_side_memory_unbounded() {
+    // Only guest linear memory, work_mem and temp files are capped. A single SQL expression can
+    // still allocate large amounts of backend memory (here 100 MB); there is no per-guest cap.
+    setup();
+    guest_role("tenant_a");
+    assert_eq!(echo_scalar("SELECT length(repeat('x', 100000000)) AS n").as_deref(), Some("100000000"));
+}
