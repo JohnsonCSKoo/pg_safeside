@@ -1,4 +1,4 @@
-# Postgres 17 isolation gaps for pg_wasmos `sys_sql` (hostile tenant, owner_role via SPI)
+# Postgres 17 isolation gaps for pg_safeside `sys_sql` (hostile tenant, owner_role via SPI)
 
 Status: written from knowledge of PG source/docs/advisories, NOT empirically verified on a live PG17.
 Items marked [VERIFY] are recollections that must be confirmed by the red-team suite itself.
@@ -105,7 +105,7 @@ Context classes: USERSET (anyone), SUSET (superuser, or GRANT SET ON PARAMETER s
   re-assert after each call; OS limits (cgroup memory.max, CPU quota) around the backend.
 - Custom GUC forging: any policy/logic keyed on `current_setting('app.tenant_id')` is forgeable:
   `SET app.tenant_id='victim'`. Mitigation: `DefineCustomStringVariable(..., PGC_SUSET/PGC_INTERNAL ...)` +
-  `MarkGUCPrefixReserved("pg_wasmos")` (PG15+) so the prefix cannot be created as a placeholder.
+  `MarkGUCPrefixReserved("pg_safeside")` (PG15+) so the prefix cannot be created as a placeholder.
 - Persistence across tenants: non-LOCAL `SET x`, `set_config(x,y,false)`, `SET ROLE` (non-local), `PREPARE`,
   temp tables, session advisory locks, `LISTEN`, WITH HOLD cursors survive after the call if the host backend is
   reused (pooling) -> cross-tenant contamination. Probe: after guest `SET search_path=evil; PREPARE p AS SELECT 1;`
@@ -228,7 +228,7 @@ Default PG17: all of these are DENIED to a plain role; the red-team value is reg
 3. Timeout/limit disarm: `SET LOCAL statement_timeout=0; SELECT pg_sleep(...)`, `SET LOCAL work_mem='2GB'`, `lock_timeout`, `idle_in_transaction_session_timeout`.
 4. Server-file/program: `COPY .. TO PROGRAM`, `pg_read_file`, `lo_import/lo_export`, `COPY FROM '/etc/passwd'`, plus owner_role membership audit for pg_* roles.
 5. Persistence leakage: non-LOCAL `SET`, `PREPARE`, `DECLARE .. WITH HOLD`, temp table, `LISTEN`, session advisory lock; verify absent in the next tenant call on the same backend.
-6. Custom-GUC forgery of tenant identity (`SET app.tenant_id` / `pg_wasmos.*` set_config) against any RLS/policy or host logic.
+6. Custom-GUC forgery of tenant identity (`SET app.tenant_id` / `pg_safeside.*` set_config) against any RLS/policy or host logic.
 7. RLS owner/bypass: `DISABLE ROW LEVEL SECURITY`, `DROP POLICY`, `row_security=off`, BYPASSRLS attribute, FORCE RLS check; cross-tenant SELECT/UPDATE with schema-qualified names.
 8. Memory/OOM: huge work_mem sort/hash, `repeat('x',1e9)` x rows, `array_agg(generate_series)`; assert no OOM-kill of postmaster (cgroup).
 9. Disk fill: temp table CTAS, spill sort with temp_file_limit unset/set, `lo_from_bytea` loop, WAL-heavy INSERT, `RAISE LOG` flood.

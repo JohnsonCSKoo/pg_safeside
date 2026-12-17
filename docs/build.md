@@ -44,7 +44,7 @@ Smoke-tested with a throwaway `cargo pgrx new` + `cargo pgrx test pg17` (passed)
 
 From Git Bash on Windows (repo is /mnt/c/projects/pg_safeside in WSL):
 
-    wsl -d Ubuntu-24.04 -u pgdev -- bash -lc '. ~/.cargo/env; export CARGO_TARGET_DIR=/home/pgdev/target/pg_wasmos; cd /mnt/c/projects/pg_safeside && <command>'
+    wsl -d Ubuntu-24.04 -u pgdev -- bash -lc '. ~/.cargo/env; export CARGO_TARGET_DIR=/home/pgdev/target/pg_safeside; cd /mnt/c/projects/pg_safeside && <command>'
 
 Do not interpolate `$PATH` in the outer shell; Windows PATH entries contain
 spaces and parentheses. Pipe output through `tr -d '\0'` if garbled.
@@ -56,7 +56,7 @@ Inside that shell (cd to the crate dir):
     cargo pgrx run pg17            # builds, installs, opens psql on pgrx PG17
     cargo pgrx install --pg-config ~/.pgrx/17.12/pgrx-install/bin/pg_config
 
-In `cargo pgrx run pg17`, use `CREATE EXTENSION pg_wasmos;`. Test PG data lives
+In `cargo pgrx run pg17`, use `CREATE EXTENSION pg_safeside;`. Test PG data lives
 in `~/.pgrx/data-17` (run) and `target/pgrx-test-data-*` (test).
 
 ## Notes

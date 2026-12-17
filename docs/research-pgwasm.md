@@ -1,4 +1,4 @@
-# Research: existing `pgwasm` Postgres extension (vs. our `pg_wasmos`)
+# Research: existing `pgwasm` Postgres extension (vs. our `pg_safeside`)
 
 Date: 2026-12-17. Source read (not built/run) from a shallow clone in the scratchpad (`.../scratchpad/pgwasm`), HEAD `535b533`.
 "Verified" = read in source; "docs-only" = stated in docs/README but not found in code; "unverified" = could not check.

@@ -1,6 +1,7 @@
-# pg_wasmos architecture (v0: `wasm_run`)
+# pg_safeside architecture (v0: `wasm_run`)
 
 This is the binding spec for the first deliverable. Decisions are numbered (A*) and mirrored in STATUS.md.
+The project name is provisional: Rust code derives it from the crate name (`EXT_NAME = env!("CARGO_PKG_NAME")`); the guest ABI (`env.sys_sql`, `sys_alloc`) is deliberately name-neutral.
 Inputs: docs/research-pgwasm.md, docs/research-isolation-gaps.md, docs/build.md.
 
 ## 1. Threat model
@@ -16,7 +17,7 @@ Inputs: docs/research-pgwasm.md, docs/research-isolation-gaps.md, docs/build.md.
 wasm_run(module bytea, entry text, fuel bigint) RETURNS jsonb
   -> {"pid":..,"result":<i64|null>,"fuel_used":..,"sql_calls":..,"elapsed_ms":..}
 ```
-- `EXECUTE` is revoked from PUBLIC and granted to role `wasmos_user`.
+- `EXECUTE` is revoked from PUBLIC and granted to role `safeside_user`.
 - `os.blob(hash bytea PK = sha256(bytes), bytes bytea, size int, created_at)`: content-addressed, insert is `ON CONFLICT DO NOTHING`.
 - `os.process(pid bigserial PK, owner_role name, module_hash bytea FK os.blob, fuel_budget bigint, entry text, invoker name, created_at)`.
 - `os.audit(id bigserial, pid, owner_role, invoker, module_hash, entry, fuel_budget, fuel_used, sql_calls, status text, detail text, started_at, finished_at)`.
@@ -25,7 +26,7 @@ wasm_run(module bytea, entry text, fuel bigint) RETURNS jsonb
 ## 3. Run sequence (all in the caller's transaction)
 
 1. Reject a nested call. A per-backend `IN_GUEST` flag is set while a guest runs, and if it is set `wasm_run` raises an ERROR.
-2. Resolve `owner_role` from the GUC `pg_wasmos.guest_role` (SUSET, default `wasmos_guest`). This is the "fixed low-privilege role". Validate it:
+2. Resolve `owner_role` from the GUC `pg_safeside.guest_role` (SUSET, default `safeside_guest`). This is the "fixed low-privilege role". Validate it:
    - **A1:** refuse to run unless all of the following hold:
      - it exists;
      - it is not superuser and not BYPASSRLS;
@@ -35,16 +36,16 @@ wasm_run(module bytea, entry text, fuel bigint) RETURNS jsonb
 
      The last condition prevents privilege *gain* by running code as a stronger role.
 3. Cap the inputs:
-   - `fuel <= pg_wasmos.max_fuel`;
-   - `length(module) <= pg_wasmos.max_module_bytes`;
+   - `fuel <= pg_safeside.max_fuel`;
+   - `length(module) <= pg_safeside.max_module_bytes`;
    - `entry` matches `^[A-Za-z_][A-Za-z0-9_]{0,63}$`.
 4. Host writes (blob, process row) run as the **extension owner**, via `SetUserIdAndSecContext(extowner, SECURITY_LOCAL_USERID_CHANGE)`, and the previous user id is then restored.
 5. Compile the module. Instantiate it with an empty `Linker` that has exactly one import, `env.sys_sql`; any other import fails instantiation. A fresh `Store` is created per run.
 6. Enter the sandbox:
    - `NewGUCNestLevel()`.
    - Force these GUCs with `set_config_option(..., PGC_SUSET, PGC_S_SESSION, GUC_ACTION_SAVE)`:
-     - `work_mem = pg_wasmos.guest_work_mem` (4MB);
-     - `temp_file_limit = pg_wasmos.guest_temp_file_limit` (64MB);
+     - `work_mem = pg_safeside.guest_work_mem` (4MB);
+     - `temp_file_limit = pg_safeside.guest_temp_file_limit` (64MB);
      - `search_path = '"$user"'`;
      - `statement_timeout = 0` (our own deadline replaces it);
      - `row_security = on`.
@@ -63,7 +64,7 @@ wasm_run(module bytea, entry text, fuel bigint) RETURNS jsonb
 
 ## 4. `sys_sql(ptr: i32, len: i32) -> i64`, the only syscall
 
-1. **Bounds:** `ptr`, `len` and `ptr+len` are checked as u32 against the guest memory size with no overflow, and `len <= pg_wasmos.max_sql_bytes` (64KB). The SQL must be valid UTF-8 with no NUL. A violation traps (the run fails). **A4:** every violation is fatal; there are no error codes to probe.
+1. **Bounds:** `ptr`, `len` and `ptr+len` are checked as u32 against the guest memory size with no overflow, and `len <= pg_safeside.max_sql_bytes` (64KB). The SQL must be valid UTF-8 with no NUL. A violation traps (the run fails). **A4:** every violation is fatal; there are no error codes to probe.
 2. **Statement gate (A5):** `pg_parse_query`. The input must be exactly one RawStmt, and its node must be `SelectStmt` (with no `intoClause`), `InsertStmt`, `UpdateStmt`, `DeleteStmt` or `MergeStmt`.
    - This rejects SET, RESET, COPY, DO, CALL, transaction control, EXPLAIN, LOCK, LISTEN, NOTIFY, PREPARE, DDL and `SELECT INTO`.
    - Data-modifying CTEs are allowed.
@@ -79,21 +80,21 @@ wasm_run(module bytea, entry text, fuel bigint) RETURNS jsonb
    - `pg_stat_reset*`.
 
    The primary control is still GRANT/RLS. The denylist only exists because some of these functions are PUBLIC-executable by default.
-4. **Execute** via SPI, non-read-only, with `tcount = pg_wasmos.max_rows` (10000), inside `PgTryBuilder`/`catch_unwind`. A Postgres error is captured and turned into a wasmtime trap that carries the SQLSTATE and **message only**.
+4. **Execute** via SPI, non-read-only, with `tcount = pg_safeside.max_rows` (10000), inside `PgTryBuilder`/`catch_unwind`. A Postgres error is captured and turned into a wasmtime trap that carries the SQLSTATE and **message only**.
    - **A7:** DETAIL, HINT and CONTEXT are dropped when the error is re-raised to the caller. Unique-violation DETAIL leaks hidden keys.
    - There are no subtransactions, so the first SQL error ends the run. No PG call happens between the catch and the re-raise at the `wasm_run` boundary.
-5. **Result:** a JSON array of objects `{col: text|null}`, built with the type output functions, at most `pg_wasmos.max_result_bytes` (1MB, larger is fatal).
-   - If the guest exports `wasmos_alloc(i32) -> i32`, the host calls it, copies the JSON in (bounds-checked again), and returns `(ptr << 32) | len`.
+5. **Result:** a JSON array of objects `{col: text|null}`, built with the type output functions, at most `pg_safeside.max_result_bytes` (1MB, larger is fatal).
+   - If the guest exports `sys_alloc(i32) -> i32`, the host calls it, copies the JSON in (bounds-checked again), and returns `(ptr << 32) | len`.
    - Otherwise it returns `SPI_processed`.
-6. `sql_calls <= pg_wasmos.max_sql_calls` (1000).
+6. `sql_calls <= pg_safeside.max_sql_calls` (1000).
 
 ## 5. Limits
 
 | Limit | Mechanism | Default GUC (SUSET) |
 |---|---|---|
-| CPU | wasmtime fuel = `fuel` arg; out-of-fuel trap -> SQLSTATE 54000 | `pg_wasmos.max_fuel` 1e10 |
-| Wall clock (wasm and SPI) | **A8:** two Postgres timeouts registered via `RegisterTimeout`. TICK (10ms) does `engine.increment_epoch()` in the handler, which is just an atomic add. The epoch-deadline callback runs on the backend thread: it traps if `InterruptPending` or the deadline has passed, otherwise it re-arms TICK. DEADLINE sets `QueryCancelPending`/`InterruptPending` and bumps the epoch, so SPI is cancelled at its next CHECK_FOR_INTERRUPTS. The result is mapped to SQLSTATE 57014 "pg_wasmos: wall-clock limit". There are no threads in the backend. | `pg_wasmos.max_runtime_ms` 5000 |
-| Guest linear memory | `StoreLimits`: memory_size cap, 1 memory, 1 table, 10k table elements, 1 instance, `trap_on_grow_failure(true)` | `pg_wasmos.max_memory_mb` 64 |
+| CPU | wasmtime fuel = `fuel` arg; out-of-fuel trap -> SQLSTATE 54000 | `pg_safeside.max_fuel` 1e10 |
+| Wall clock (wasm and SPI) | **A8:** two Postgres timeouts registered via `RegisterTimeout`. TICK (10ms) does `engine.increment_epoch()` in the handler, which is just an atomic add. The epoch-deadline callback runs on the backend thread: it traps if `InterruptPending` or the deadline has passed, otherwise it re-arms TICK. DEADLINE sets `QueryCancelPending`/`InterruptPending` and bumps the epoch, so SPI is cancelled at its next CHECK_FOR_INTERRUPTS. The result is mapped to SQLSTATE 57014 "pg_safeside: wall-clock limit". There are no threads in the backend. | `pg_safeside.max_runtime_ms` 5000 |
+| Guest linear memory | `StoreLimits`: memory_size cap, 1 memory, 1 table, 10k table elements, 1 instance, `trap_on_grow_failure(true)` | `pg_safeside.max_memory_mb` 64 |
 | Native stack | `Config::max_wasm_stack(512KiB)` | n/a |
 | Postgres-side memory and disk | forced `work_mem`/`temp_file_limit`; guest cannot SET (A5) or `set_config` (A6) | see §3.6 |
 
@@ -119,7 +120,7 @@ Engine config: Cranelift; `consume_fuel(true)`; `epoch_interruption(true)`; `was
 ## 7. Layout
 
 ```
-pg_wasmos/                 pgrx crate (repo subdir)
+pg_safeside/                 pgrx crate (repo subdir)
   src/lib.rs               GUCs, _PG_init, wasm_run, schema SQL (extension_sql!)
   src/sandbox.rs           role/GUC/timeout enter-leave, role validation
   src/engine.rs            Engine config, StoreLimits, epoch/timeout plumbing
