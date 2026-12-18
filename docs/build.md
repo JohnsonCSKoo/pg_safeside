@@ -1,66 +1,128 @@
-# Build environment
+# Build and test guide
 
-Build and test run inside WSL2 (Ubuntu 24.04) as the non-root user `pgdev`.
+`pg_safeside` builds and runs on Linux (native Linux or WSL2 on Windows). Native Windows builds are not supported here: pgrx on Windows/MSVC requires EDB binaries and extra symbol-export setup, and the A14 `RLIMIT_AS` SQL memory cap (`memlimit.rs`) is Linux-only (a no-op on other OSes).
 
-## Versions
+## Tested versions
 
 | Component | Version |
 |---|---|
-| pgrx / cargo-pgrx | 0.20.1 (supports PG15-PG19; PG17 and PG18 both OK; we target PG17) |
-| wasmtime | 51.0.1 stable (MSRV 1.97; 52.0.0 is only rc) |
-| Postgres | 17.12 (pgrx-managed, `~/.pgrx/17.12/pgrx-install`) |
-| rustc | stable 1.100.1 (pgrx 0.20.1 needs >= 1.99.1), plus `wasm32-unknown-unknown` |
-| Tools | wabt (`wat2wasm`), binaryen (`wasm-opt`), clang/libclang, ccache |
+| `pgrx` / `cargo-pgrx` | `0.20.1` (pinned in `pg_safeside/Cargo.toml`; default feature `pg17`) |
+| `wasmtime` | `51.0.1` (pinned; features `runtime`, `cranelift`, `std` only) |
+| `wasmparser` | `0.263.0` (pinned) |
+| PostgreSQL | `17.12` (pgrx-managed or system PG 17) |
+| `rustc` | `1.100.1` (`pgrx 0.20.1` requires `>= 1.99.1`), plus target `wasm32-unknown-unknown` |
+| Tools | `wabt` (`wat2wasm`), `binaryen` (`wasm-opt`), `clang` / `libclang-dev`, `ccache` |
 
-## Why WSL, not native Windows
+## Setup on plain Linux (Debian / Ubuntu)
 
-pgrx lists x86_64 Windows as tested (MSVC + LLVM, EDB prebuilt PG), but it is
-the least-trodden path: PG must come from EDB binaries, `cargo pgrx run/test`
-need Windows-specific setup, and Wasmtime/PG extension symbol export is far
-smoother on Linux. Linux also matches deployment targets. Builds from `/mnt/c`
-are slow, so artifacts go to the WSL ext4 disk via `CARGO_TARGET_DIR`.
+Run as a **non-root** user (PostgreSQL refuses to run as root). Install system dependencies with `sudo`:
 
-## One-time setup (already done on this machine)
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  build-essential pkg-config libclang-dev clang \
+  libreadline-dev zlib1g-dev flex bison libxml2-dev libxslt-dev libssl-dev \
+  libicu-dev git ccache wabt binaryen curl ca-certificates
+```
 
-As root in WSL:
+Install Rust, `cargo-pgrx`, and initialize a pgrx-managed PostgreSQL 17 instance:
 
-    apt-get update && apt-get install -y build-essential pkg-config libclang-dev clang \
-      libreadline-dev zlib1g-dev flex bison libxml2-dev libxslt-dev libssl-dev \
-      libicu-dev git ccache wabt binaryen curl ca-certificates
-    useradd -m -s /bin/bash pgdev
+```bash
+curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal \
+  --default-toolchain stable -t wasm32-unknown-unknown
+. "$HOME/.cargo/env"
+cargo install --locked cargo-pgrx --version 0.20.1
+cargo pgrx init --pg17 download
+```
 
-As pgdev:
+`cargo pgrx init --pg17 download` builds PostgreSQL 17 under `~/.pgrx/` (a few minutes). If you already have system PostgreSQL 17 with development headers (`postgresql-server-dev-17`), you can point pgrx at it instead with `cargo pgrx init --pg17 /usr/lib/postgresql/17/bin/pg_config`.
 
-    curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable \
-      -t wasm32-unknown-unknown
-    . ~/.cargo/env
-    cargo install --locked cargo-pgrx --version 0.20.1
-    cargo pgrx init --pg17 download      # builds PG 17.12 in ~/.pgrx, a few minutes
-    git config --global --add safe.directory /mnt/c/projects/pg_safeside
+## Additional setup for WSL2 (Windows hosts)
 
-Smoke-tested with a throwaway `cargo pgrx new` + `cargo pgrx test pg17` (passed).
+1. If your WSL distro runs as `root` by default, create a non-root user for PostgreSQL and builds:
 
-## Running commands in the repo
+   ```bash
+   useradd -m -s /bin/bash pgdev
+   ```
 
-From Git Bash on Windows (repo is /mnt/c/projects/pg_safeside in WSL):
+2. Put `CARGO_TARGET_DIR` on the Linux ext4 filesystem (for example, `export CARGO_TARGET_DIR="$HOME/target/pg_safeside"`). Building directly on `/mnt/c/...` is very slow.
+3. If the git checkout lives on the Windows filesystem, mark it safe for Linux `git`:
 
-    wsl -d Ubuntu-24.04 -u pgdev -- bash -lc '. ~/.cargo/env; export CARGO_TARGET_DIR=/home/pgdev/target/pg_safeside; cd /mnt/c/projects/pg_safeside && <command>'
+   ```bash
+   git config --global --add safe.directory /mnt/c/path/to/pg_safeside
+   ```
 
-Do not interpolate `$PATH` in the outer shell; Windows PATH entries contain
-spaces and parentheses. Pipe output through `tr -d '\0'` if garbled.
+4. When invoking WSL from Windows (PowerShell or Git Bash), do not interpolate the Windows `$PATH` into the WSL command (Windows paths often contain spaces and parentheses). Example from PowerShell:
 
-Inside that shell (cd to the crate dir):
+   ```powershell
+   wsl -d Ubuntu-24.04 -u pgdev -- bash -lc '. ~/.cargo/env; export CARGO_TARGET_DIR="$HOME/target/pg_safeside"; cd /mnt/c/path/to/pg_safeside/pg_safeside && cargo pgrx test pg17'
+   ```
 
-    cargo build                    # plain build
-    cargo pgrx test pg17           # run #[pg_test] and unit tests
-    cargo pgrx run pg17            # builds, installs, opens psql on pgrx PG17
-    cargo pgrx install --pg-config ~/.pgrx/17.12/pgrx-install/bin/pg_config
+## Building and running tests
 
-In `cargo pgrx run pg17`, use `CREATE EXTENSION pg_safeside;`. Test PG data lives
-in `~/.pgrx/data-17` (run) and `target/pgrx-test-data-*` (test).
+All `cargo` commands run inside `pg_safeside/`:
 
-## Notes
+```bash
+cd pg_safeside
 
-- Docker is not used. pgdev has read/write access to /mnt/c/projects/pg_safeside.
-- WSL git there needs the `safe.directory` entry above; prefer running git from Windows.
-- Compile `.wat` fixtures with `wat2wasm x.wat -o x.wasm`; optimise with `wasm-opt -O2`.
+# Debug build
+cargo build
+
+# Release build
+cargo build --release
+
+# Run all 101 #[pg_test] tests (automatically preloads pg_safeside via pg_test::postgresql_conf_options)
+cargo pgrx test pg17
+```
+
+You can also run the wrapper script from the repository root:
+
+```bash
+./scripts/ci.sh
+```
+
+`scripts/ci.sh` runs `cargo fmt --check`, `cargo clippy`, and `cargo pgrx test pg17`. Formatting and clippy issues only warn; any test failure exits non-zero. Extra arguments are forwarded to `cargo pgrx test pg17` (for example, `./scripts/ci.sh rt_h1` to filter tests).
+
+## Installing and running interactively
+
+**`wasm_run` refuses to execute (SQLSTATE `55000`) unless `pg_safeside` is loaded via `shared_preload_libraries`.**
+
+### With `cargo pgrx run`
+
+`cargo pgrx run pg17` uses the pgrx-managed data directory (`~/.pgrx/data-17`). Add `pg_safeside` to its `postgresql.conf` before calling `wasm_run`:
+
+```bash
+# Once, after the first `cargo pgrx run pg17` creates ~/.pgrx/data-17:
+echo "shared_preload_libraries = 'pg_safeside'" >> ~/.pgrx/data-17/postgresql.conf
+cargo pgrx stop pg17
+cargo pgrx run pg17
+```
+
+Then inside `psql`:
+
+```sql
+CREATE EXTENSION pg_safeside;
+```
+
+### Installing into an existing PostgreSQL 17 cluster
+
+```bash
+cd pg_safeside
+cargo pgrx install --release --pg-config /path/to/pg_config
+```
+
+Or build a relocatable package directory with `cargo pgrx package --pg-config /path/to/pg_config` (this is how `bench/build.sh` builds against a separate PGDG Postgres 17 install).
+
+After installing the shared library and extension SQL/control files:
+
+1. Add `shared_preload_libraries = 'pg_safeside'` to `postgresql.conf`.
+2. Restart PostgreSQL.
+3. Run `CREATE EXTENSION pg_safeside;` in the target database as a superuser.
+
+## Compiling guest `.wat` files
+
+The test suite compiles `pg_safeside/guests/*.wat` automatically using the Rust `wat` crate (enabled under feature `pg_test`). To assemble standalone `.wat` modules from the command line:
+
+```bash
+wat2wasm guest.wat -o guest.wasm
+wasm-opt -O2 guest.wasm -o guest.opt.wasm   # optional
+```
