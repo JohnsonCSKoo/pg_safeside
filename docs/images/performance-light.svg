@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 420" width="940" height="420" role="img" aria-labelledby="title desc">
+  <title id="title">pg_safeside warm wasm_run latency before and after optimization (light theme)</title>
+  <desc id="desc">Two side-by-side bar charts with separate zero-based y-axes showing median warm wasm_run latency in milliseconds for 1 client before (same-session re-run) and after optimization (O1 module cache, O3 kept host plans, O4 catalog denylist lookups). Left panel, trivial 36-byte module (y-axis 0 to 1.5 ms): 1.198 ms before vs 0.406 ms after, 2.9x faster (-66%). Right panel, ~100 KB 100-function module (y-axis 0 to 60 ms): 49.72 ms before vs 0.665 ms after, 75x faster (-98.7%).</desc>
+
+  <defs>
+    <style>
+      .font-sans { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .title { font-size: 19px; font-weight: 700; fill: #1f2328; }
+      .subtitle { font-size: 14px; fill: #59636e; }
+      .legend-text { font-size: 14px; fill: #1f2328; }
+      .panel-title { font-size: 15px; font-weight: 700; fill: #1f2328; }
+      .delta { font-size: 14px; font-weight: 600; fill: #1d4ed8; }
+      .scale-note { font-size: 14px; fill: #59636e; }
+      .axis-label { font-size: 14px; fill: #59636e; }
+      .cat-label { font-size: 14px; font-weight: 600; fill: #1f2328; }
+      .cat-sub { font-size: 14px; fill: #59636e; }
+      .val-before { font-size: 14px; font-weight: 700; fill: #475569; }
+      .val-after { font-size: 14px; font-weight: 700; fill: #1d4ed8; }
+      .footnote { font-size: 14px; fill: #59636e; }
+    </style>
+  </defs>
+
+  <!-- Background -->
+  <rect x="0" y="0" width="940" height="420" fill="#ffffff"/>
+
+  <!-- Header -->
+  <text x="24" y="32" class="font-sans title">Warm wasm_run latency: before vs. after optimization</text>
+  <text x="24" y="54" class="font-sans subtitle">Median latency in ms (1 client, lower is faster · separate y-axes starting at 0)</text>
+
+  <!-- Legend -->
+  <rect x="616" y="18" width="14" height="14" rx="3" fill="#94a3b8" stroke="#64748b" stroke-width="1"/>
+  <text x="638" y="30" class="font-sans legend-text">Before (re-run)</text>
+
+  <rect x="766" y="18" width="14" height="14" rx="3" fill="#2563eb" stroke="#1d4ed8" stroke-width="1"/>
+  <text x="788" y="30" class="font-sans legend-text">After (O1/O3/O4)</text>
+
+  <!-- ==================== LEFT PANEL: Trivial (36 B) ==================== -->
+  <rect x="24" y="74" width="434" height="306" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
+  <text x="44" y="102" class="font-sans panel-title">Trivial module (36 B)</text>
+  <text x="44" y="124" class="font-sans"><tspan class="delta">2.9× faster (−66%)</tspan><tspan class="scale-note">  ·  scale: 0–1.5 ms</tspan></text>
+
+  <!-- Y-axis unit & gridlines (y = 320 at 0.0, y = 158 at 1.5 -> 162 px = 108 px/ms) -->
+  <text x="90" y="143" text-anchor="end" class="font-sans axis-label">ms</text>
+
+  <line x1="100" y1="158" x2="436" y2="158" stroke="#d8dee4" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="90" y="163" text-anchor="end" class="font-sans axis-label">1.5</text>
+
+  <line x1="100" y1="212" x2="436" y2="212" stroke="#d8dee4" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="90" y="217" text-anchor="end" class="font-sans axis-label">1.0</text>
+
+  <line x1="100" y1="266" x2="436" y2="266" stroke="#d8dee4" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="90" y="271" text-anchor="end" class="font-sans axis-label">0.5</text>
+
+  <!-- Axes -->
+  <line x1="100" y1="158" x2="100" y2="320" stroke="#8c959f" stroke-width="1.5"/>
+  <line x1="100" y1="320" x2="436" y2="320" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="90" y="325" text-anchor="end" class="font-sans axis-label">0</text>
+
+  <!-- Bars: Trivial -->
+  <!-- Before: 1.198 ms -> h = 129.4 px, y = 190.6 -->
+  <rect x="148" y="191" width="92" height="129" rx="4" fill="#94a3b8" stroke="#64748b" stroke-width="1"/>
+  <text x="194" y="181" text-anchor="middle" class="font-sans val-before">1.198 ms</text>
+  <text x="194" y="343" text-anchor="middle" class="font-sans cat-label">Before</text>
+  <text x="194" y="362" text-anchor="middle" class="font-sans cat-sub">(re-run)</text>
+
+  <!-- After: 0.406 ms -> h = 43.8 px, y = 276.2 -->
+  <rect x="296" y="276" width="92" height="44" rx="4" fill="#2563eb" stroke="#1d4ed8" stroke-width="1"/>
+  <text x="342" y="266" text-anchor="middle" class="font-sans val-after">0.406 ms</text>
+  <text x="342" y="343" text-anchor="middle" class="font-sans cat-label">After</text>
+  <text x="342" y="362" text-anchor="middle" class="font-sans cat-sub">(O1/O3/O4)</text>
+
+  <!-- ==================== RIGHT PANEL: ~100 KB (100 functions) ==================== -->
+  <rect x="482" y="74" width="434" height="306" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
+  <text x="502" y="102" class="font-sans panel-title">~100 KB module (100 functions)</text>
+  <text x="502" y="124" class="font-sans"><tspan class="delta">75× faster (−98.7%)</tspan><tspan class="scale-note">  ·  scale: 0–60 ms</tspan></text>
+
+  <!-- Y-axis unit & gridlines (y = 320 at 0, y = 158 at 60 -> 162 px = 2.7 px/ms) -->
+  <text x="548" y="143" text-anchor="end" class="font-sans axis-label">ms</text>
+
+  <line x1="558" y1="158" x2="894" y2="158" stroke="#d8dee4" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="548" y="163" text-anchor="end" class="font-sans axis-label">60</text>
+
+  <line x1="558" y1="212" x2="894" y2="212" stroke="#d8dee4" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="548" y="217" text-anchor="end" class="font-sans axis-label">40</text>
+
+  <line x1="558" y1="266" x2="894" y2="266" stroke="#d8dee4" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="548" y="271" text-anchor="end" class="font-sans axis-label">20</text>
+
+  <!-- Axes -->
+  <line x1="558" y1="158" x2="558" y2="320" stroke="#8c959f" stroke-width="1.5"/>
+  <line x1="558" y1="320" x2="894" y2="320" stroke="#8c959f" stroke-width="1.5"/>
+  <text x="548" y="325" text-anchor="end" class="font-sans axis-label">0</text>
+
+  <!-- Bars: ~100 KB -->
+  <!-- Before: 49.72 ms -> h = 134.2 px, y = 185.8 -->
+  <rect x="606" y="186" width="92" height="134" rx="4" fill="#94a3b8" stroke="#64748b" stroke-width="1"/>
+  <text x="652" y="176" text-anchor="middle" class="font-sans val-before">49.72 ms</text>
+  <text x="652" y="343" text-anchor="middle" class="font-sans cat-label">Before</text>
+  <text x="652" y="362" text-anchor="middle" class="font-sans cat-sub">(re-run)</text>
+
+  <!-- After: 0.665 ms -> h = 1.8 px (drawn 2 px at baseline y=318), label cleanly above -->
+  <rect x="754" y="318" width="92" height="2" fill="#2563eb"/>
+  <text x="800" y="308" text-anchor="middle" class="font-sans val-after">0.665 ms</text>
+  <text x="800" y="343" text-anchor="middle" class="font-sans cat-label">After</text>
+  <text x="800" y="362" text-anchor="middle" class="font-sans cat-sub">(O1/O3/O4)</text>
+
+  <!-- Footnote -->
+  <text x="24" y="405" class="font-sans footnote">PostgreSQL 17.12 (WSL2), release build, synchronous_commit = off, same-session re-run · docs/bench.md</text>
+</svg>

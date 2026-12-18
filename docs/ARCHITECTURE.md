@@ -6,6 +6,12 @@ The project name is provisional. Rust code derives the GUC prefix and error mess
 
 Background and dated records: [research-pgwasm.md](research-pgwasm.md), [research-isolation-gaps.md](research-isolation-gaps.md), [review-security-1.md](review-security-1.md), [review-security-2.md](review-security-2.md), [STATUS.md](STATUS.md), and [bench.md](bench.md).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="images/architecture-light.svg">
+  <img alt="pg_safeside architecture overview: a caller SQL session calls wasm_run inside a PostgreSQL 17 backend; the untrusted Wasm guest runs inside a sandbox boundary with no WASI and no filesystem, network, or clock imports, and its only import env.sys_sql passes a parse gate, three-hook function denylist, and Linux RLIMIT_AS cap before executing through SPI as guest_role under GRANT and RLS; host audit tables (os.blob, os.process, os.audit) are written only by the host as extension owner." src="images/architecture-light.svg">
+</picture>
+
 ## 1. Threat model
 
 - **Attacker:** the author of the WebAssembly module, and the tenant calling `wasm_run`.
@@ -46,6 +52,47 @@ Extension installation creates schema `os`, owned by the extension owner, with a
 ## 3. Execution sequence
 
 Everything runs inside the caller's transaction.
+
+```mermaid
+sequenceDiagram
+    participant C as Caller session
+    participant H as wasm_run host
+    participant P as PostgreSQL
+    participant G as Wasm guest
+
+    C->>H: wasm_run(module, entry, fuel)
+    Note over H: Check preload, fuel,<br/>entry name and module size
+    H->>P: Validate the guest role
+
+    alt Module already cached
+        Note over H: Reuse compiled module
+    else Cache miss
+        Note over H: Compile module<br/>(cannot be cancelled)
+    end
+
+    H->>P: Write os.blob and os.process (as extension owner)
+    H->>P: Enter sandbox: recheck role, reset plan cache,<br/>force settings, switch role, start timers
+    H->>G: Start a fresh instance and call entry
+
+    loop Each sys_sql call, up to max_sql_calls
+        G->>H: env.sys_sql(ptr, len)
+        H->>P: Check the statement, run it as the guest role
+        P-->>H: Rows (GRANT + RLS) or SQL error
+        H-->>G: Row count / JSON (or fatal trap)
+    end
+
+    G-->>H: Return value or fatal trap
+    H->>P: Leave sandbox: disarm timers, restore role,<br/>discard all guest setting changes
+
+    alt Run succeeded (no caught SQL error)
+        H->>P: Write os.audit (as extension owner)
+        H-->>C: Result as JSONB
+    else Violation, limit, timeout, trap, or SQL error
+        Note over H: Write one server LOG line
+        H--xC: Raise ERROR (mapped SQLSTATE)
+        Note over P: Guest writes and os.* rows roll back<br/>(sequence increments do not)
+    end
+```
 
 1. **Preconditions (`lib.rs`).**
    - Reject nested calls: if the per-backend `IN_GUEST` flag is set, raise `42501`.
@@ -117,6 +164,19 @@ Everything runs inside the caller's transaction.
 - **Fatal-on-violation rule (A4):** every ABI violation, limit violation, denied statement, denied function, or SQL error becomes an uncatchable Wasmtime trap and fails the run. There are no error codes returned to the guest to probe.
 
 ### Per-call processing (`syscall.rs`, `gate.rs`)
+
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 460, "rankSpacing": 28}}}%%
+flowchart TD
+    S(["Guest calls env.sys_sql(ptr, len)"])
+    A["<b>Call limits and memory bounds</b><br/>54000: too many calls<br/>38000: text too long, bad pointer, bad UTF-8 or NUL"]
+    B["<b>Statement gate</b><br/>42601: syntax error<br/>42501: not exactly one SELECT, INSERT,<br/>UPDATE, DELETE or MERGE"]
+    C["<b>Function denylist, before execution</b><br/>42501: denied function in the query"]
+    D["<b>Run as the guest role</b><br/>42501: no GRANT, RLS check failed,<br/>or denied function reached indirectly<br/>53200: memory cap, 53400: temp file limit<br/>57014: deadline, or the SQL error's own code"]
+    E["<b>Result limits</b><br/>54000: result too large, or a write<br/>returned more than max_rows<br/>38000: bad sys_alloc"]
+    OK(["Row count or JSON goes back to the guest"])
+    S --> A --> B --> C --> D --> E --> OK
+```
 
 1. **Pre-checks and bounds:** verify `IN_GUEST` (`42501`), increment `sql_calls` and check `<= max_sql_calls` (`54000`), check `len <= max_sql_bytes` (`38000`), verify `(ptr as u32) + (len as u32)` does not overflow or exceed exported `memory` size (`38000`), and verify valid UTF-8 with no NUL byte (`38000`).
 
@@ -223,6 +283,12 @@ A standalone harness using the same `Config` agreed (worst case 1745 ms for the 
 ## 7. Optimization and caching
 
 Four optimization decisions (**O1**–**O4**) target the hotspots measured in [bench.md](bench.md) without weakening any security check:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/performance-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="images/performance-light.svg">
+  <img alt="Bar charts with separate zero-based y-axes showing median warm wasm_run latency before (same-session re-run) and after optimization (O1, O3, O4): trivial 36 B module dropped from 1.198 ms to 0.406 ms (2.9x faster), and ~100 KB 100-function module dropped from 49.72 ms to 0.665 ms (75x faster)." src="images/performance-light.svg">
+</picture>
 
 - **O1 — Per-backend compiled-module cache (`modcache.rs`):** LRU `HashMap<[u8; 32], Entry>` behind a `Mutex` never held across a call that can raise `ERROR`. Keyed by SHA-256 plus byte length; hits clone the `wasmtime::Module` (`Arc`). Bounded by `pg_safeside.module_cache_mb` using `Module::image_range().len() + wasm_len + 4096` as a size estimate (`0` disables and drops all entries; lowering the GUC evicts on the next call; modules larger than the budget are compiled without caching). **Never persisted or shared across backends** (`Module::serialize`/`deserialize` are not used, because loading native code from a tamperable source would give backend code execution). The A12 `wasmparser` pre-pass still runs on every call, so lowering caps blocks previously cached modules (`rt_cache_respects_lowered_caps`).
 - **O2 — No instance reuse:** a fresh `Store` and `Instance` are built on every run. Instantiation costs 0.4–1.1 us, and reusing an instance would carry linear memory, globals, tables, and fuel state across runs.

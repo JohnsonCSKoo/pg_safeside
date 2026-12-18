@@ -1,0 +1,158 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 670" width="1000" height="670" role="img" aria-labelledby="title desc">
+  <title id="title">pg_safeside architecture overview (dark theme)</title>
+  <desc id="desc">A caller SQL session calls wasm_run inside a PostgreSQL 17 backend process within the caller's transaction. The wasm_run host validates the guest role, runs a wasmparser pre-pass and per-backend LRU module cache, sets SECURITY_RESTRICTED_OPERATION and 11 forced GUCs, resets the plan cache, and executes the untrusted WebAssembly guest inside a sandbox boundary. The guest has no WASI, filesystem, network, or clock imports. Its only way out is env.sys_sql, which passes a single-statement DML parse gate, a three-hook function denylist, and a Linux RLIMIT_AS cap before running through SPI as the low-privilege guest_role under GRANT and Row-Level Security. Host audit tables (os.blob, os.process, os.audit) are written only by the host as extension owner and are inaccessible to the guest.</desc>
+
+  <defs>
+    <style>
+      .font-sans { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .title { font-size: 20px; font-weight: 700; fill: #e6edf3; }
+      .subtitle { font-size: 14px; fill: #9198a1; }
+      .badge-text { font-size: 14px; font-weight: 600; fill: #f2cc60; }
+      .legend-text { font-size: 14px; fill: #e6edf3; }
+      .container-title { font-size: 15px; font-weight: 700; fill: #e6edf3; }
+      .box-title-host { font-size: 15px; font-weight: 700; fill: #c4b5fd; }
+      .box-title-guest { font-size: 15px; font-weight: 700; fill: #fbbf24; }
+      .box-title-pg { font-size: 15px; font-weight: 700; fill: #93c5fd; }
+      .box-title-muted { font-size: 14px; font-weight: 700; fill: #e6edf3; }
+      .body { font-size: 14px; fill: #e6edf3; }
+      .muted { font-size: 14px; fill: #9198a1; }
+      .arrow-label { font-size: 14px; font-weight: 600; fill: #e6edf3; }
+      .arrow-sub { font-size: 14px; fill: #9198a1; }
+      .x-mark { font-size: 14px; font-weight: 700; fill: #f85149; }
+    </style>
+
+    <marker id="arrow-neutral" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#9ca3af"/>
+    </marker>
+    <marker id="arrow-guest" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#f59e0b"/>
+    </marker>
+    <marker id="arrow-host" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#a78bfa"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect x="0" y="0" width="1000" height="670" fill="#0d1117"/>
+
+  <!-- Header -->
+  <text x="24" y="32" class="font-sans title">pg_safeside architecture</text>
+  <text x="24" y="54" class="font-sans subtitle">Untrusted WebAssembly inside the caller's PostgreSQL 17 transaction</text>
+
+  <!-- Experimental note badge -->
+  <rect x="668" y="16" width="308" height="34" rx="17" fill="#2d2208" stroke="#d29922" stroke-width="1.5"/>
+  <text x="822" y="38" text-anchor="middle" class="font-sans badge-text">Experimental POC · Not for production</text>
+
+  <!-- Legend -->
+  <rect x="24" y="72" width="14" height="14" rx="3" fill="#2b2111" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="46" y="84" class="font-sans legend-text">Untrusted guest</text>
+
+  <rect x="180" y="72" width="14" height="14" rx="3" fill="#231b38" stroke="#a78bfa" stroke-width="1.5"/>
+  <text x="202" y="84" class="font-sans legend-text">Extension host</text>
+
+  <rect x="328" y="72" width="14" height="14" rx="3" fill="#13233a" stroke="#60a5fa" stroke-width="1.5"/>
+  <text x="350" y="84" class="font-sans legend-text">PostgreSQL</text>
+
+  <rect x="458" y="72" width="14" height="14" rx="3" fill="#1d1810" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="4 2"/>
+  <text x="480" y="84" class="font-sans legend-text">Sandbox boundary</text>
+
+  <!-- Caller SQL session -->
+  <rect x="44" y="104" width="288" height="58" rx="8" fill="#13233a" stroke="#60a5fa" stroke-width="1.5"/>
+  <text x="188" y="128" text-anchor="middle" class="font-sans box-title-pg">Caller SQL session</text>
+  <text x="188" y="149" text-anchor="middle" class="font-sans muted">Role in safeside_user or superuser</text>
+
+  <!-- PostgreSQL 17 backend outer container -->
+  <rect x="24" y="204" width="952" height="446" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <text x="414" y="231" class="font-sans container-title">PostgreSQL 17 backend process (caller's transaction)</text>
+
+  <!-- Arrows: Caller <-> wasm_run host -->
+  <line x1="112" y1="162" x2="112" y2="244" stroke="#9ca3af" stroke-width="1.8" marker-end="url(#arrow-neutral)"/>
+  <text x="122" y="187" class="font-sans arrow-label">wasm_run(...)</text>
+
+  <line x1="274" y1="248" x2="274" y2="166" stroke="#9ca3af" stroke-width="1.8" marker-end="url(#arrow-neutral)"/>
+  <text x="284" y="187" class="font-sans arrow-sub">JSONB result, or ERROR (rollback)</text>
+
+  <!-- wasm_run host box -->
+  <rect x="44" y="248" width="288" height="194" rx="8" fill="#231b38" stroke="#a78bfa" stroke-width="1.5"/>
+  <text x="60" y="274" class="font-sans box-title-host">wasm_run host (Rust / Wasmtime)</text>
+  <line x1="44" y1="286" x2="332" y2="286" stroke="#4c1d95" stroke-width="1"/>
+  <text x="60" y="313" class="font-sans body">• Preload &amp; 2× role checks</text>
+  <text x="60" y="339" class="font-sans body">• wasmparser caps &amp; LRU cache</text>
+  <text x="60" y="365" class="font-sans body">• Restricted context &amp; 11 GUCs</text>
+  <text x="60" y="391" class="font-sans body">• ResetPlanCache &amp; wall timers</text>
+  <text x="60" y="417" class="font-sans body">• Rollback GUCs on every exit</text>
+
+  <!-- Arrows: wasm_run host <-> Sandbox -->
+  <line x1="332" y1="316" x2="410" y2="316" stroke="#a78bfa" stroke-width="1.8" marker-end="url(#arrow-host)"/>
+  <text x="373" y="306" text-anchor="middle" class="font-sans arrow-label">run entry</text>
+
+  <line x1="414" y1="364" x2="336" y2="364" stroke="#9ca3af" stroke-width="1.8" marker-end="url(#arrow-neutral)"/>
+  <text x="373" y="384" text-anchor="middle" class="font-sans arrow-sub">ok / trap</text>
+
+  <!-- Sandbox boundary -->
+  <rect x="414" y="248" width="542" height="194" rx="10" fill="#1d1810" stroke="#f59e0b" stroke-width="2" stroke-dasharray="8 5"/>
+  <text x="430" y="274" class="font-sans box-title-guest">Sandbox boundary</text>
+  <text x="572" y="274" class="font-sans muted">(IN_GUEST = true)</text>
+
+  <!-- Untrusted Wasm guest card -->
+  <rect x="430" y="288" width="294" height="138" rx="8" fill="#2b2111" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="446" y="314" class="font-sans box-title-guest">Untrusted Wasm guest</text>
+  <line x1="430" y1="326" x2="724" y2="326" stroke="#78350f" stroke-width="1"/>
+  <text x="446" y="350" class="font-sans body">Fresh Store &amp; Instance per run</text>
+  <text x="446" y="375" class="font-sans body">Fuel + 10 ms epoch + deadline</text>
+  <text x="446" y="400" class="font-sans body">StoreLimits (memory &amp; table)</text>
+
+  <!-- Not exposed to guest card -->
+  <rect x="740" y="288" width="200" height="138" rx="8" fill="#161b22" stroke="#6e3630" stroke-width="1.5"/>
+  <text x="756" y="314" class="font-sans box-title-muted">Not exposed to guest</text>
+  <line x1="740" y1="326" x2="940" y2="326" stroke="#442726" stroke-width="1"/>
+  <text x="756" y="348" class="font-sans x-mark">×</text>
+  <text x="774" y="348" class="font-sans muted">No WASI</text>
+  <text x="756" y="370" class="font-sans x-mark">×</text>
+  <text x="774" y="370" class="font-sans muted">No filesystem</text>
+  <text x="756" y="392" class="font-sans x-mark">×</text>
+  <text x="774" y="392" class="font-sans muted">No network</text>
+  <text x="756" y="414" class="font-sans x-mark">×</text>
+  <text x="774" y="414" class="font-sans muted">No clock import</text>
+
+  <!-- Arrow: wasm_run host -> Host audit tables -->
+  <line x1="112" y1="442" x2="112" y2="498" stroke="#a78bfa" stroke-width="1.8" marker-end="url(#arrow-host)"/>
+  <text x="124" y="466" class="font-sans arrow-label">Host SPI only</text>
+  <text x="124" y="486" class="font-sans arrow-sub">as extension owner</text>
+
+  <!-- Host audit tables box -->
+  <rect x="44" y="502" width="288" height="130" rx="8" fill="#13233a" stroke="#60a5fa" stroke-width="1.5"/>
+  <text x="60" y="528" class="font-sans box-title-pg">Host audit tables (os.*)</text>
+  <line x1="44" y1="540" x2="332" y2="540" stroke="#1e3a5f" stroke-width="1"/>
+  <text x="60" y="564" class="font-sans body">os.blob, os.process, os.audit</text>
+  <text x="60" y="588" class="font-sans body">Written by host; guest denied</text>
+  <text x="60" y="612" class="font-sans muted">Rolls back on ERROR (LOG kept)</text>
+
+  <!-- Single exit from Sandbox: env.sys_sql -->
+  <line x1="548" y1="426" x2="548" y2="498" stroke="#f59e0b" stroke-width="2.2" marker-end="url(#arrow-guest)"/>
+  <text x="560" y="466" class="font-sans arrow-label">env.sys_sql(ptr, len)</text>
+  <text x="560" y="486" class="font-sans arrow-sub">only guest import</text>
+
+  <line x1="522" y1="502" x2="522" y2="430" stroke="#9ca3af" stroke-width="1.6" marker-end="url(#arrow-neutral)"/>
+  <text x="510" y="476" text-anchor="end" class="font-sans arrow-sub">rows / JSON</text>
+
+  <!-- SQL gate & function denylist box -->
+  <rect x="414" y="502" width="258" height="130" rx="8" fill="#231b38" stroke="#a78bfa" stroke-width="1.5"/>
+  <text x="430" y="528" class="font-sans box-title-host">SQL gate &amp; denylist</text>
+  <line x1="414" y1="540" x2="672" y2="540" stroke="#4c1d95" stroke-width="1"/>
+  <text x="430" y="564" class="font-sans body">1. Parse gate (1 SELECT / DML)</text>
+  <text x="430" y="588" class="font-sans body">2. 3-hook function denylist</text>
+  <text x="430" y="612" class="font-sans body">3. Linux RLIMIT_AS during SPI</text>
+
+  <!-- Arrow: SQL gate -> SPI as guest_role -->
+  <line x1="672" y1="567" x2="712" y2="567" stroke="#a78bfa" stroke-width="1.8" marker-end="url(#arrow-host)"/>
+  <text x="694" y="556" text-anchor="middle" class="font-sans arrow-label">SPI</text>
+
+  <!-- SPI as guest_role box -->
+  <rect x="716" y="502" width="240" height="130" rx="8" fill="#13233a" stroke="#60a5fa" stroke-width="1.5"/>
+  <text x="732" y="528" class="font-sans box-title-pg">SPI as guest_role</text>
+  <line x1="716" y1="540" x2="956" y2="540" stroke="#1e3a5f" stroke-width="1"/>
+  <text x="732" y="564" class="font-sans body">Restricted context · RLS on</text>
+  <text x="732" y="588" class="font-sans body">GRANT &amp; RLS filter rows</text>
+  <text x="732" y="612" class="font-sans body">User tables (no os.* access)</text>
+</svg>
