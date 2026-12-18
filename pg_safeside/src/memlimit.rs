@@ -14,7 +14,7 @@
 //!   it can never stay lowered for the rest of the backend's life, e.g. if an error escaped to a
 //!   plpgsql handler without passing through our catch.
 //!
-//! Residual risk (see "Implementation notes (revision 1)" in docs/ARCHITECTURE.md): between the
+//! Residual risk (see docs/ARCHITECTURE.md section 9, A14): between the
 //! failing allocation and the restore, code that is not ours runs with the limit still lowered:
 //! Postgres' error machinery (uses the pre-allocated `ErrorContext`, safe), then pgrx's error
 //! catch (`CaughtPostgresError::catch`: it creates a small memory context and copies the error

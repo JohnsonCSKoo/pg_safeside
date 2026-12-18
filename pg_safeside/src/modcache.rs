@@ -1,4 +1,4 @@
-//! Per-backend compiled-module cache (optimization O1, ARCHITECTURE.md "Optimization (revision 2)").
+//! Per-backend compiled-module cache (optimization O1, ARCHITECTURE.md section 7).
 //!
 //! * Key: the SHA-256 of the module bytes (the same hash as `os.blob`). Value: the
 //!   `wasmtime::Module` compiled by this backend's own `Engine`.

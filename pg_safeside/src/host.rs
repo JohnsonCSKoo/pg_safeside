@@ -1,4 +1,4 @@
-//! Host bookkeeping (optimization O3, ARCHITECTURE.md "Optimization (revision 2)").
+//! Host bookkeeping (optimization O3, ARCHITECTURE.md section 7).
 //!
 //! The statements the host itself runs on every `wasm_run` (role validation, blob + process
 //! insert, audit insert) are prepared once per backend with `SPI_prepare` + `SPI_keepplan` and

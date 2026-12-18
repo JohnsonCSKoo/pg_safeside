@@ -383,7 +383,7 @@ unsafe fn deny_function(oid: pg_sys::Oid) -> ! {
 /// This is needed on top of `fmgr_hook` because `fmgr_info()` takes a fast path for builtin
 /// functions (everything in `fmgr_builtins[]`, which includes `set_config`, `current_setting`,
 /// `pg_advisory_lock`, `pg_notify` and the replication-slot functions) *before* it consults
-/// `needs_fmgr_hook`, so the fmgr hook never sees them. See "Implementation notes (revision 1)".
+/// `needs_fmgr_hook`, so the fmgr hook never sees them. See ARCHITECTURE.md section 4 (A11).
 #[pg_guard]
 unsafe extern "C-unwind" fn object_access(
     access: pg_sys::ObjectAccessType::Type,

@@ -2,7 +2,7 @@
 name = "pg_safeside"
 version = "0.0.1"
 edition = "2021"
-license = "BSD-3-Clause"
+license = "Apache-2.0"
 description = "Run untrusted WebAssembly inside Postgres with the authority of one low-privilege role"
 
 [lib]

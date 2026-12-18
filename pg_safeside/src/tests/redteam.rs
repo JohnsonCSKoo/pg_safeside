@@ -1435,7 +1435,7 @@ fn rt_grant_layer_superuser_functions() {
 
 // =============================================================================================
 // 14. Regression tests for the confirmed holes H1-H12 (docs/review-security-1.md).
-//     Each asserts the SAFE outcome of ARCHITECTURE.md Revision 1; against code without the fix
+//     Each asserts the SAFE outcome of ARCHITECTURE.md; against code without the fix
 //     it fails, which reproduces the hole.
 //     Not tested here: A11's "refuse to run unless the library is in shared_preload_libraries"
 //     (cannot be exercised from inside a pgrx test backend), H10 (internal SPI hygiene, only

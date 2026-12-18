@@ -1,4 +1,4 @@
-//! Tests for the revision-2 optimizations (ARCHITECTURE.md "Optimization (revision 2)"):
+//! Tests for the revision-2 optimizations (ARCHITECTURE.md section 7):
 //! the per-backend compiled-module cache and the host bookkeeping paths. The cache counters are
 //! per backend and other tests share the backend, so every test uses its own module constants
 //! and compares counters before and after.
