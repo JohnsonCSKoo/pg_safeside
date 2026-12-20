@@ -6,6 +6,16 @@ The project name is provisional. Rust code derives the GUC prefix and error mess
 
 Background and dated records: [research-pgwasm.md](research-pgwasm.md), [research-isolation-gaps.md](research-isolation-gaps.md), [review-security-1.md](review-security-1.md), [review-security-2.md](review-security-2.md), [STATUS.md](STATUS.md), and [bench.md](bench.md).
 
+**High-level overview:**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/overview-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="images/overview-light.svg">
+  <img alt="Overview of pg_safeside: your app calls wasm_run inside a PostgreSQL transaction; the untrusted WebAssembly program runs in a sandbox with time, memory, and work limits; its only door out is SQL only, running as a low-privilege role that can reach only the tables and rows you granted; files, network, and other tables are out of reach. Marked Experimental." src="images/overview-light.svg">
+</picture>
+
+**Detailed view:**
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/architecture-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="images/architecture-light.svg">
@@ -227,7 +237,7 @@ flowchart TD
 | `pg_safeside.max_function_locals` | int | `10000` | `0` .. `1000000` | Maximum locals in one function (A12 pre-pass) |
 | `pg_safeside.max_sql_bytes` | int (bytes) | `65536` (64 KiB) | `1` .. `i32::MAX` | Maximum length of one `sys_sql` statement |
 | `pg_safeside.max_sql_calls` | int | `1000` | `0` .. `i32::MAX` | Maximum `sys_sql` calls per run |
-| `pg_safeside.max_rows` | int | `10000` | `0` .. `i32::MAX - 1` | Maximum rows per `sys_sql` statement |
+| `pg_safeside.max_rows` | int | `10000` | `0` .. `i32::MAX - 1` | Maximum rows per `sys_sql` statement (`SELECT` truncates; DML traps) |
 | `pg_safeside.max_result_bytes` | int (bytes) | `1048576` (1 MiB) | `1` .. `i32::MAX` | Maximum JSON result size per `sys_sql` call |
 | `pg_safeside.max_sql_memory_mb` | int (MB) | `256` | `0` .. `1048576` | Extra `RLIMIT_AS` allowed during `SPI_execute` (`0` disables; Linux only) |
 | `pg_safeside.guest_work_mem` | int (kB) | `4096` (4 MB) | `64` .. `i32::MAX` | `work_mem` forced inside the sandbox |
@@ -287,7 +297,7 @@ Four optimization decisions (**O1**–**O4**) target the hotspots measured in [b
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/performance-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="images/performance-light.svg">
-  <img alt="Bar charts with separate zero-based y-axes showing median warm wasm_run latency before (same-session re-run) and after optimization (O1, O3, O4): trivial 36 B module dropped from 1.198 ms to 0.406 ms (2.9x faster), and ~100 KB 100-function module dropped from 49.72 ms to 0.665 ms (75x faster)." src="images/performance-light.svg">
+  <img alt="Bar charts with separate zero-based y-axes showing median warm wasm_run latency before and after optimization: trivial 36 B module dropped from 1.198 ms to 0.406 ms (2.9x faster), and ~100 KB 100-function module dropped from 49.72 ms to 0.665 ms (75x faster)." src="images/performance-light.svg">
 </picture>
 
 - **O1 — Per-backend compiled-module cache (`modcache.rs`):** LRU `HashMap<[u8; 32], Entry>` behind a `Mutex` never held across a call that can raise `ERROR`. Keyed by SHA-256 plus byte length; hits clone the `wasmtime::Module` (`Arc`). Bounded by `pg_safeside.module_cache_mb` using `Module::image_range().len() + wasm_len + 4096` as a size estimate (`0` disables and drops all entries; lowering the GUC evicts on the next call; modules larger than the budget are compiled without caching). **Never persisted or shared across backends** (`Module::serialize`/`deserialize` are not used, because loading native code from a tamperable source would give backend code execution). The A12 `wasmparser` pre-pass still runs on every call, so lowering caps blocks previously cached modules (`rt_cache_respects_lowered_caps`).
@@ -314,7 +324,7 @@ See [redteam-plan.md](redteam-plan.md) for the complete inventory of all 101 `#[
 - **Unbounded host table growth (H12):** `os.blob`, `os.process`, and `os.audit` have no quotas or garbage collection.
 - **External cancel race (H9):** an external `pg_cancel_backend` arriving after `DEADLINE` fired and before `finish_deadline()` clears `QueryCancelPending` is cleared along with ours (the run still fails with `57014`).
 - **Per-backend cache memory (O1):** up to roughly `module_cache_mb * max_connections` across a cluster, retained until each backend exits. The size estimate omits some Wasmtime metadata and can exceed the budget by tens of percent. If the `Engine` config ever becomes GUC-dependent, the cache key must include it.
-- **Operational trade-offs:** `shared_preload_libraries` is mandatory (`55000` otherwise); `current_setting` is denied, breaking RLS policies that depend on it; `ResetPlanCache()` forces the caller's cached plans to re-plan after every run.
+- **Operational trade-offs:** `shared_preload_libraries` is mandatory (`55000` otherwise); `current_setting` is denied, breaking RLS policies that depend on it; `ResetPlanCache()` forces the caller's cached plans to re-plan after every run (~17–19 ms per 200 plans).
 - **Deployer-created functions:** any `PUBLIC`-executable `SECURITY DEFINER` function runs as its owner and bypasses RLS (`known_gap_security_definer_runs_as_owner`); a deployer plpgsql function that `FETCH`es a refcursor given by name would reopen H17.
 - **PostgreSQL visibility and side channels (`known_gap_*`):** catalog names (`pg_class`, `pg_namespace`, `pg_roles`), relation sizes and `reltuples`, unique-index existence oracle (`23505` / `ON CONFLICT DO NOTHING`, with `DETAIL` scrubbed), `clock_timestamp()` timing, and minor session metadata (text-search config, client address, trigger depth, subtransaction count).
 - **Unverified edge cases:** the non-index fallback in O4's denylist range scan (`ignore_system_indexes`) has no dedicated test. Caches of initialised `ExprState` outside plpgsql were not found but are not ruled out.

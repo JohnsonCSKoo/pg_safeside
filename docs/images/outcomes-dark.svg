@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 400" width="920" height="400" role="img" aria-labelledby="title desc">
+  <title id="title">Two outcomes of a wasm_run call (dark theme)</title>
+  <desc id="desc">Flow diagram showing the two outcomes when a program runs via wasm_run inside a transaction. Top path: if the program finishes normally within its limits, its table writes stay in the transaction and the run is recorded in the database. Bottom path: if the program fails, runs too long or uses too much, or tries something not allowed, it stops with an error, its table writes are undone, no run record is saved in the database, and one line is written to the server log. A note states that sequence numbers and random-number generator state are not undone on failure.</desc>
+
+  <defs>
+    <style>
+      .sans { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .title { font-size: 22px; font-weight: 700; fill: #e6edf3; }
+      .subtitle { font-size: 16px; fill: #9da7b3; }
+      .box-title-guest { font-size: 18px; font-weight: 700; fill: #fbbf24; }
+      .box-title-ok { font-size: 18px; font-weight: 700; fill: #56d364; }
+      .box-title-fail { font-size: 18px; font-weight: 700; fill: #ff7b72; }
+      .body { font-size: 16px; fill: #e6edf3; }
+      .muted { font-size: 16px; fill: #9da7b3; }
+      .note { font-size: 16px; fill: #9da7b3; }
+    </style>
+
+    <marker id="arrow-ok" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arrow-fail" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#f85149"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect x="0" y="0" width="920" height="400" fill="#0d1117"/>
+
+  <!-- Header -->
+  <text x="28" y="40" class="sans title">Two outcomes of a wasm_run call</text>
+  <text x="28" y="66" class="sans subtitle">Runs inside your transaction: changes are kept together or undone together</text>
+
+  <!-- Start box: Program runs (vertically centered with both branches at y=220) -->
+  <rect x="28" y="159" width="194" height="122" rx="10" fill="#241c0d" stroke="#f59e0b" stroke-width="2.2" stroke-dasharray="8 5"/>
+  <text x="125" y="201" text-anchor="middle" class="sans box-title-guest">Program runs</text>
+  <text x="125" y="231" text-anchor="middle" class="sans body">Inside your</text>
+  <text x="125" y="255" text-anchor="middle" class="sans body">transaction</text>
+
+  <!-- Branch arrows from Start -->
+  <path d="M 222 198 H 256 V 146 H 284" fill="none" stroke="#3fb950" stroke-width="2.2" marker-end="url(#arrow-ok)"/>
+  <path d="M 222 242 H 256 V 280 H 284" fill="none" stroke="#f85149" stroke-width="2.2" marker-end="url(#arrow-fail)"/>
+
+  <!-- TOP PATH: Success -->
+  <rect x="288" y="96" width="262" height="100" rx="10" fill="#0f2419" stroke="#3fb950" stroke-width="1.8"/>
+  <text x="308" y="130" class="sans box-title-ok">✓  Finishes normally</text>
+  <text x="308" y="158" class="sans muted">Within time, memory,</text>
+  <text x="308" y="180" class="sans muted">and permission limits</text>
+
+  <line x1="550" y1="146" x2="592" y2="146" stroke="#3fb950" stroke-width="2.2" marker-end="url(#arrow-ok)"/>
+
+  <rect x="596" y="96" width="296" height="100" rx="10" fill="#0f2419" stroke="#3fb950" stroke-width="1.8"/>
+  <text x="616" y="130" class="sans box-title-ok">Changes saved</text>
+  <text x="616" y="158" class="sans body">• Table writes stay in transaction</text>
+  <text x="616" y="182" class="sans body">• Run recorded in database</text>
+
+  <!-- BOTTOM PATH: Failure -->
+  <rect x="288" y="216" width="262" height="128" rx="10" fill="#251316" stroke="#f85149" stroke-width="1.8"/>
+  <text x="308" y="249" class="sans box-title-fail">×  Fails or is stopped</text>
+  <text x="308" y="277" class="sans muted">• Crash or SQL error</text>
+  <text x="308" y="301" class="sans muted">• Over time, memory, or work</text>
+  <text x="308" y="325" class="sans muted">• Action not allowed</text>
+
+  <line x1="550" y1="280" x2="592" y2="280" stroke="#f85149" stroke-width="2.2" marker-end="url(#arrow-fail)"/>
+
+  <rect x="596" y="216" width="296" height="128" rx="10" fill="#251316" stroke="#f85149" stroke-width="1.8"/>
+  <text x="616" y="249" class="sans box-title-fail">Stops with an error</text>
+  <text x="616" y="277" class="sans body">• Table writes are undone</text>
+  <text x="616" y="301" class="sans body">• No database run record</text>
+  <text x="616" y="325" class="sans body">• One line written to server log</text>
+
+  <!-- Honest exception note -->
+  <text x="28" y="380" class="sans note">Note: sequence numbers and random-number generator state are not undone on failure.</text>
+</svg>
