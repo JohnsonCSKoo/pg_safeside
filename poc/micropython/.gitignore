@@ -1,0 +1,4 @@
+*.wasm
+*.wasm.raw
+script_data.c
+__pycache__/

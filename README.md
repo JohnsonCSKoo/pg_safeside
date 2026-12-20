@@ -82,6 +82,23 @@ Sample result (`pid`, `fuel_used`, and `elapsed_ms` vary; `result` is `2`, the r
 - **Return value:** without `sys_alloc`, returns `SPI_processed` (row count). If the guest exports `sys_alloc(len: i32) -> i32`, the host formats rows as a JSON array of `{col: text | null}` objects, allocates guest memory via `sys_alloc`, copies the JSON in, and returns `(ptr << 32) | len`.
 - **Errors:** every violation or SQL error is a fatal trap that aborts `wasm_run` and rolls back the caller's transaction. Only SQLSTATE and the primary message survive (`DETAIL`, `HINT`, and `CONTEXT` are dropped).
 
+## MicroPython guest (proof of concept)
+
+Guests do not have to be written in a low-level language. [poc/micropython/](poc/micropython/README.md) compiles MicroPython v1.29.0 into a 134 KB module whose only import is `env.sys_sql`. A Python script is baked in at build time and calls `sql("...")`, which returns a list of dicts:
+
+```python
+sql("INSERT INTO x.t VALUES (1)")
+rows = sql("SELECT count(*) AS c FROM x.t")
+result = int(rows[0]["c"])   # returned to the caller
+```
+
+It is experimental, like the rest of the project, and has two known limits:
+
+- **Every Python exception ends the run**, even inside `try/except`, and rolls everything back. This build replaces `setjmp`/`longjmp` with an abort. The proper fix is WebAssembly exception handling, which the host currently rejects; accepting it is the next step and needs its own security review.
+- **Garbage collection is disabled.** The 3 MiB heap is a plain arena, so a script that allocates more than that in total gets a `MemoryError`.
+
+The first call in a connection took about 330 to 390 ms, because it compiles the module. Later calls took about 1 to 1.3 ms.
+
 ## How the sandbox works
 
 - **Role validation and restricted context:** `pg_safeside.guest_role` is validated twice (including immediately before switching) to reject superuser, `BYPASSRLS`, `REPLICATION`, `pg_*` memberships (including `INHERIT FALSE`), database owners, and roles stronger than the caller. Switching uses `SetUserIdAndSecContext` with `SECURITY_RESTRICTED_OPERATION`, not `SET LOCAL ROLE`.
@@ -212,6 +229,7 @@ PostgreSQL 17.12 in WSL2, release build, `synchronous_commit = off`, shared desk
 - `pg_safeside/` — Rust extension crate (`src/`), control file, `.wat` test guests (`guests/`).
 - `scripts/ci.sh` — `fmt`/`clippy` checks (warnings) and `cargo pgrx test pg17`.
 - `bench/` — benchmark scripts, standalone `engine-bench`, and raw results ([bench/README.md](bench/README.md)).
+- `poc/micropython/` — MicroPython guest proof of concept.
 - `docs/` — living docs and dated review/research records.
 
 ## Documentation

@@ -27,6 +27,14 @@ Running log of decisions, test runs, confirmed security holes, and the Phase 1 v
 - [x] Baseline benchmarks ([bench.md](bench.md))
 - [x] Optimization (O1 module cache, O3 kept host plans, O4 catalog denylist lookups; [bench.md](bench.md))
 
+## Proof of concept: MicroPython guest (2026-12-20)
+
+[poc/micropython/](../poc/micropython/README.md) runs Python scripts as a guest: MicroPython v1.29.0 as a 134 KB module that imports only `env.sys_sql`. Experimental. `pg_safeside/src` is unchanged, and the demos are not part of the Rust test suite or CI. A `test.sh` run on the benchmark cluster gave the expected result for every demo.
+
+- **Limit: every Python exception ends the run**, even inside `try/except`, because the build replaces `setjmp`/`longjmp` with an abort.
+- **Limit: garbage collection is disabled**, so the 3 MiB heap is a plain arena.
+- **Next step, not done:** the host rejects the WebAssembly exception-handling feature, which is the proper fix for the first limit. Enabling `Config::wasm_exceptions` changes which modules the sandbox accepts, so it needs its own change and security review.
+
 ## Test runs
 
 ### Run 1 (2026-12-17, after initial v0 implementation): 71 / 73 pass
